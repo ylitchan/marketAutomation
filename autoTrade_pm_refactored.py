@@ -1657,18 +1657,14 @@ class BinanceMarketData(MarketData):
                     end_time=d - 1,
                     limit=29,
                 )
-                if (
-                    isinstance(history, (list, tuple))
-                    and 0 < len(history) < 29
-                    and self._valid_history(history, d, count=len(history))
-                ):
-                    raise InsufficientKlineHistory(
-                        f"{symbol}历史日K仅{len(history)}根，需要29根，本次跳过"
-                    )
                 if not self._valid_history(history, d):
                     raise ValueError("历史日K数量/日期/数值无效")
                 history = tuple(tuple(row[:6]) for row in history)
                 self.cache.kline_history[symbol] = history
+            if len(history) < 29:
+                raise InsufficientKlineHistory(
+                    f"{symbol}历史日K仅{len(history)}根，需要29根，本次跳过"
+                )
             current = self._latest_bar(symbol)
             if current is None or current[0] != d:
                 self.logger.warning(f"历史请求期间WS失效或跨日 symbol={symbol}")
@@ -1681,8 +1677,8 @@ class BinanceMarketData(MarketData):
             return MarketBars()
 
     @classmethod
-    def _valid_history(cls, rows, d, count=29):
-        if not isinstance(rows, (list, tuple)) or len(rows) != count:
+    def _valid_history(cls, rows, d):
+        if not isinstance(rows, (list, tuple)) or not 1 <= len(rows) <= 29:
             return False
         for i, row in enumerate(rows):
             if (
@@ -1692,7 +1688,7 @@ class BinanceMarketData(MarketData):
             ):
                 return False
             if row[0] != d - (
-                count - i
+                len(rows) - i
             ) * cls.KLINE_INTERVAL_MS or not cls._valid_ohlcv(row):
                 return False
         return True
