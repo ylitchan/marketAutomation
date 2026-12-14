@@ -1343,9 +1343,10 @@ class BinanceMarketData(MarketData):
         self._slot_symbols.update(symbols)
         self._slot_events = {symbol: asyncio.Event() for symbol in self._slot_symbols}
         self._slot_deadline = deadline
-        if not self._slot_symbols:
-            return ()
         async with self._slot_lock:
+            await self._unsubscribe_completed()
+            if not self._slot_symbols:
+                return ()
             if self._stream is not None and not self._stream.disconnected.is_set():
                 try:
                     await self._subscribe_active()
@@ -1372,19 +1373,22 @@ class BinanceMarketData(MarketData):
         self._slot_events.clear()
         self._slot_deadline = None
         async with self._slot_lock:
-            completed = sorted(self._subscribed_symbols - self._slot_symbols)
-            if completed and self._stream is not None:
-                try:
-                    await self._stream.unsubscribe_batch(completed)
-                    self._subscribed_symbols.difference_update(completed)
-                    self.logger.info(
-                        f"WS检测结束退订:{len(completed)} 待处理:{len(self._slot_symbols)}"
-                    )
-                except Exception as error:
-                    self._connection_failed(error)
-                    await self._stream.finish()
-            elif self._slot_symbols:
-                self.logger.info(f"WS继续保留待处理标的:{len(self._slot_symbols)}")
+            await self._unsubscribe_completed()
+        if self._slot_symbols:
+            self.logger.info(f"WS继续保留待处理标的:{len(self._slot_symbols)}")
+
+    async def _unsubscribe_completed(self):
+        completed = sorted(self._subscribed_symbols - self._slot_symbols)
+        if completed and self._stream is not None:
+            try:
+                await self._stream.unsubscribe_batch(completed)
+                self._subscribed_symbols.difference_update(completed)
+                self.logger.info(
+                    f"WS检测结束退订:{len(completed)} 待处理:{len(self._slot_symbols)}"
+                )
+            except Exception as error:
+                self._connection_failed(error)
+                await self._stream.finish()
 
     def complete_slot_symbol(self, symbol):
         self._slot_symbols.discard(symbol)
@@ -2794,34 +2798,35 @@ class TradingEngine:
             if context.exit_only
             else self.cache.snapshot[slot :: self.BATCH_SLOT_COUNT]
         )
-        symbols = tuple(
-            dict.fromkeys(
-                (
-                    *candidates,
-                    *self.state.snapshot().positions,
-                    *self.state.pending_symbols(),
-                )
-            )
-        )
+        pending = self.state.pending_symbols()
+        symbols = dict.fromkeys((*candidates, *self.state.snapshot().positions))
+        for symbol in pending:
+            symbols.pop(symbol, None)
+            # 上轮未完成的行情也不能重新进入本轮补查任务。
+            self.strategy.data.complete_slot_symbol(symbol)
         deadline = (
             deadline
             if deadline is not None
             else time.monotonic() + self.CYCLE_TIMEOUT_SECONDS
         )
         try:
-            symbols = await self.strategy.data.begin_slot(symbols, deadline)
             async with asyncio.TaskGroup() as group:
                 tasks = [
-                    group.create_task(self._process_slot_symbol(symbol, context))
-                    for symbol in symbols
+                    group.create_task(self.process_instrument(symbol, context))
+                    for symbol in pending
                 ]
+                active = await self.strategy.data.begin_slot(tuple(symbols), deadline)
+                tasks.extend(
+                    group.create_task(self._process_slot_symbol(symbol, context))
+                    for symbol in active
+                )
         finally:
             await self.strategy.data.end_slot()
         outcomes = Counter(
             t.result() if not t.cancelled() else ScanOutcome.FAILED for t in tasks
         )
         self.logger.info(
-            f"扫描完成 window:{window} slot:{slot} 成功:{outcomes[ScanOutcome.PROCESSED]}/{len(symbols)} "
+            f"扫描完成 window:{window} slot:{slot} 成功:{outcomes[ScanOutcome.PROCESSED]}/{len(tasks)} "
             f"跳过:{outcomes[ScanOutcome.SKIPPED]} 无行情:{outcomes[ScanOutcome.NO_DATA]} "
             f"待确认:{outcomes[ScanOutcome.PENDING]} 失败:{outcomes[ScanOutcome.FAILED]}"
         )
@@ -3361,8 +3366,14 @@ class AUTOBN(MarketStrategy):
                 }
             )
             patch = StatePatch(positions=((symbol, held),))
+        price_stop = (
+            (held.stop_loss > 0 and price <= held.stop_loss)
+            if is_long
+            else price >= held.stop_loss
+        )
         if (
-            is_long
+            not price_stop
+            and is_long
             and held.tp_count > 0
             and isinstance(held.guard, OIStop)
             and math.isfinite(held.guard.open_interest)
@@ -3390,11 +3401,7 @@ class AUTOBN(MarketStrategy):
         reason = None
         ratio = 1.0
         stage = None
-        if (
-            (held.stop_loss > 0 and price <= held.stop_loss)
-            if is_long
-            else price >= held.stop_loss
-        ):
+        if price_stop:
             if is_long:
                 reason = "止盈后价格止损" if held.tp_count > 0 else "初始止损"
             else:
@@ -3710,15 +3717,40 @@ class AUTOBN(MarketStrategy):
                 passed = oi_5m_last <= oi_peak * (1 - self.BD_OI_DRAWDOWN_RATIO)
                 return (True, None, None) if passed else (False, None, None)
 
-            # 多空人数比：1h序列按UTC小时缓存，5m那根按当前周期缓存
-            lsr_1h = await self.data.lsr_1h(symbol, dtn)
-            lsr_5m = await self.data.lsr_5m(symbol)
-            if not lsr_1h or not lsr_5m:
+            if positionSide != PositionSide.LONG.value:
+                return False, None, None
+            oi_5m = await self.data.oi_5m(symbol)
+            if not oi_5m:
+                return False, None, None
+            current_oi = float(oi_5m[-1]["sumOpenInterest"])
+            if not math.isfinite(current_oi) or current_oi <= 0:
+                return False, None, None
+            oi_1h = await self.data.oi_history(symbol, dtn, "1h")
+            if not oi_1h:
+                return False, None, None
+            end = len(oi_1h) - self.LONG_OI_CHEB_EXCLUDE_RECENT_COUNT
+            if end < self.MIN_CHEB_SAMPLE_SIZE:
+                return False, None, None
+            values = [float(item["sumOpenInterest"]) for item in oi_1h]
+            if not current_oi >= max(values):
+                return False, None, None
+            sample = values[:end]
+            chebyshev = sample_probability(sample, current_oi)
+            if not chebyshev["chebyshev_upper_bound"] < self.CHEBYSHEV_EXTREME_THRESHOLD:
                 return False, None, None
 
-            lsrd = float(lsr_5m[0]["longShortRatio"])  # 当前值
+            # 两个小时序列独立刷新，必须按样本末点时间戳配对。
+            lsr_1h = await self.data.lsr_1h(symbol, dtn)
+            if not lsr_1h:
+                return False, None, None
+            timestamp = int(oi_1h[end - 1]["timestamp"])
+            reference = next(
+                (row for row in reversed(lsr_1h) if int(row["timestamp"]) == timestamp),
+                None,
+            )
+            if reference is None:
+                return False, None, None
 
-            # 多仓比例提取：优先 longAccount，缺失时由 longShortRatio 推导
             def _extract_long_ratio(item):
                 long_account = item.get("longAccount")
                 if long_account is not None:
@@ -3726,65 +3758,14 @@ class AUTOBN(MarketStrategy):
                 lsr = float(item["longShortRatio"])
                 return lsr / (1 + lsr)
 
-            oi_5m = await self.data.oi_5m(symbol)
-
-            if not oi_5m:
+            blend = (
+                sample[-1] * _extract_long_ratio(reference)
+                + (current_oi - sample[-1]) * self.OI_DELTA_LONG_RATIO_WEIGHT
+            ) / current_oi
+            lsr_5m = await self.data.lsr_5m(symbol)
+            if not lsr_5m or blend < _extract_long_ratio(lsr_5m[0]):
                 return False, None, None
-            oi_5m_last = float(oi_5m[-1]["sumOpenInterest"])
-            if positionSide == PositionSide.LONG.value:
-                oi_1h = await self.data.oi_history(symbol, dtn, "1h")
-
-                if not oi_1h:
-                    return False, None, None
-                sum_open_interest_1h = [
-                    float(item["sumOpenInterest"]) for item in oi_1h
-                ]
-                oi_hist_for_cheb = sum_open_interest_1h[
-                    : -self.LONG_OI_CHEB_EXCLUDE_RECENT_COUNT
-                ]
-                if len(oi_hist_for_cheb) < self.MIN_CHEB_SAMPLE_SIZE:
-                    return False, None, None
-
-                if oi_5m_last <= 0:
-                    return False, None, None
-
-                # blend 基准：切比雪夫区间最后一根的OI和多仓比例（同一根）
-                # 两条1h序列独立更新缓存，末根可能错位，按时间戳配对
-                window_end_oi = oi_hist_for_cheb[-1]
-                window_end_ts = int(
-                    oi_1h[-self.LONG_OI_CHEB_EXCLUDE_RECENT_COUNT - 1]["timestamp"]
-                )
-                lsr_1h_by_ts = {int(item["timestamp"]): item for item in lsr_1h}
-                window_end_lsr = lsr_1h_by_ts.get(window_end_ts)
-                if window_end_lsr is None:
-                    return False, None, None
-
-                window_end_long_ratio = _extract_long_ratio(window_end_lsr)
-                long_ratio_5m = _extract_long_ratio(lsr_5m[0])
-
-                blend = (
-                    window_end_oi * window_end_long_ratio
-                    + (oi_5m_last - window_end_oi) * self.OI_DELTA_LONG_RATIO_WEIGHT
-                ) / oi_5m_last
-
-                if blend < long_ratio_5m:
-                    return False, None, None
-
-                chebyshev = sample_probability(
-                    oi_hist_for_cheb,
-                    oi_5m_last,
-                )
-                passed = (
-                    oi_5m_last >= max(sum_open_interest_1h)
-                    and chebyshev["chebyshev_upper_bound"]
-                    < self.CHEBYSHEV_EXTREME_THRESHOLD
-                )
-                if not passed:
-                    return False, None, None
-
-                stop_guard_threshold = self._oi_stop_threshold(chebyshev)
-                return True, lsrd, stop_guard_threshold
-
+            return True, float(lsr_5m[0]["longShortRatio"]), self._oi_stop_threshold(chebyshev)
         except Exception:
             self.data.logger.exception("检查增仓信号时发生错误")
             return False, None, None

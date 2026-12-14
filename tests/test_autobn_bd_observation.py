@@ -67,6 +67,28 @@ class AUTOBNOIThresholdTests(unittest.IsolatedAsyncioTestCase):
             {"longShortRatio": 0.5, "longAccount": 0.3}
         ])
 
+    async def test_long_rejects_oi_before_ratios(self):
+        for current in (0, 149, 150):
+            with self.subTest(current=current):
+                self.data.oi_5m.return_value = [{"sumOpenInterest": current}]
+                if current == 150:
+                    self.data.oi_history.return_value = [
+                        {"timestamp": i, "sumOpenInterest": 149 + i % 2} for i in range(30)
+                    ]
+                with patch.object(trading, "sample_probability", wraps=trading.sample_probability) as stats:
+                    self.assertEqual(await self.strategy.check_side(SYMBOL, "LONG", NOW), (False, None, None))
+                    self.assertEqual(stats.call_count, int(current == 150))
+                self.data.lsr_1h.assert_not_awaited()
+                self.data.lsr_5m.assert_not_awaited()
+                if current == 0:
+                    self.data.oi_history.assert_not_awaited()
+
+    async def test_missing_or_unpaired_hourly_ratio_skips_current_ratio(self):
+        for rows in ([], [{"timestamp": 900, "longAccount": 0.5}]):
+            self.data.lsr_1h.return_value = rows
+            self.assertEqual(await self.strategy.check_side(SYMBOL, "LONG", NOW), (False, None, None))
+            self.data.lsr_5m.assert_not_awaited()
+
     async def test_long_entry_saves_chebyshev_threshold_below_90_percent(self):
         self.data.basis_rate = AsyncMock(return_value=0.0)
         bars = replace(make_bars(close=101.0), highs=(103.0,) * 30, lows=(97.0,) * 30)
@@ -224,9 +246,23 @@ class AUTOBNPostProfitOITrackingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(decision.intent.position.guard.open_interest, 180.0)
         self.assertEqual(dict(decision.patch.positions)[SYMBOL].guard.open_interest, 180.0)
 
-    async def test_exit_and_add_intents_keep_updated_guard(self):
-        for price, kind, reason in ((40.0, trading.ActionKind.CLOSE, "止盈后价格止损"),
-                                     (210.0, trading.ActionKind.CLOSE, "止盈"),
+    async def test_repaired_price_stop_keeps_patch_without_oi(self):
+        decision = await self.check(self.held.model_copy(update={"stop_loss": 0}), price=90.0)
+        self.assertEqual(decision.intent.position.close_reason, "止盈后价格止损")
+        self.assertEqual(dict(decision.patch.positions)[SYMBOL].stop_loss, 98.0)
+        self.data.oi_history.assert_not_awaited()
+
+    async def test_price_stop_skips_oi_and_keeps_previous_guard(self):
+        decision = await self.check(price=self.held.stop_loss)
+        self.assertEqual(decision.intent.kind, trading.ActionKind.CLOSE)
+        self.assertEqual(decision.intent.position.close_reason, "止盈后价格止损")
+        self.assertEqual(decision.intent.position.guard, self.held.guard)
+        self.assertEqual(decision.intent.ratio, 1.0)
+        self.data.oi_history.assert_not_awaited()
+        self.data.oi_5m.assert_not_awaited()
+
+    async def test_profit_and_add_intents_keep_updated_guard(self):
+        for price, kind, reason in ((210.0, trading.ActionKind.CLOSE, "止盈"),
                                      (90.0, trading.ActionKind.ADD, "")):
             with self.subTest(price=price):
                 decision = await self.check(price=price)
@@ -940,6 +976,83 @@ class AUTOBNSameCycleEntryTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(asyncio.CancelledError):
                 await self.engine.process_instrument(SYMBOL, trading.MarketContext(now=NOW))
         self.executor.submit.assert_not_awaited()
+
+    async def test_pending_during_reconnect_unsubscribes_before_market_scan(self):
+        data = trading.BinanceMarketData(Mock(), Mock())
+        stream = Mock()
+        stream.disconnected = asyncio.Event()
+        stream.unsubscribe_batch = AsyncMock()
+        data._stream = stream
+        data._ws_task = asyncio.current_task()
+        data._slot_symbols.update((SYMBOL, "OTHER"))
+        async with data._slot_lock:
+            # 重连已发起订阅，确认前本轮开始排除待确认订单。
+            data.complete_slot_symbol(SYMBOL)
+            starting = asyncio.create_task(data.begin_slot((), 1))
+            await asyncio.sleep(0)
+            data._subscribed_symbols.update((SYMBOL, "OTHER"))
+        self.assertEqual(await starting, ("OTHER",))
+        stream.unsubscribe_batch.assert_awaited_once_with([SYMBOL])
+        await data.end_slot()
+
+    async def test_carried_pending_unsubscribed_without_losing_other_symbol(self):
+        data = trading.BinanceMarketData(Mock(), Mock())
+        self.strategy.data = data
+        data.bootstrap = AsyncMock()
+        data.universe = Mock(return_value=(SYMBOL,))
+        data.wait_ready = AsyncMock(return_value=False)
+        stream = Mock()
+        stream.disconnected = asyncio.Event()
+        stream.subscribe_batch = AsyncMock()
+        stream.unsubscribe_batch = AsyncMock()
+        data._stream = stream
+        data._ws_task = asyncio.current_task()
+        await data.begin_slot((SYMBOL, "OTHER"), 1)
+        await data.end_slot()
+        stream.subscribe_batch.reset_mock()
+        held = self.position(trading.PositionSide.LONG)
+        self.seed(None, held)
+        order = trading.PreparedOrder(
+            trading.TradeIntent(trading.ActionKind.ADD, SYMBOL, held, 100), 1, 100, 100
+        )
+        self.state.remember_order(order)
+        self.executor.reconcile = AsyncMock(return_value=trading.ExecutionResult(trading.ExecutionStatus.UNKNOWN))
+        await self.engine._scan(NOW)
+        self.executor.reconcile.assert_awaited_once_with(order)
+        stream.unsubscribe_batch.assert_awaited_once_with([SYMBOL])
+        stream.subscribe_batch.assert_not_awaited()
+        data.wait_ready.assert_awaited_once_with("OTHER")
+        self.state.resolve_order(SYMBOL)
+        await self.engine._scan(NOW + datetime.timedelta(minutes=1))
+        stream.subscribe_batch.assert_awaited_once_with([SYMBOL])
+
+    async def test_pending_held_candidate_skips_ws_and_resumes_after_resolution(self):
+        held = self.position(trading.PositionSide.LONG)
+        self.seed(None, held)
+        pending = trading.PreparedOrder(
+            trading.TradeIntent(trading.ActionKind.ADD, SYMBOL, held, 100), 1, 100, 100
+        )
+        self.state.remember_order(pending)
+        self.executor.reconcile = AsyncMock(side_effect=[
+            trading.ExecutionResult(trading.ExecutionStatus.UNKNOWN),
+            trading.ExecutionResult(trading.ExecutionStatus.FAILED),
+        ])
+        self.data.bootstrap = AsyncMock()
+        self.data.positions_snapshot.return_value = None
+        self.data.universe.return_value = (SYMBOL,)
+        self.data.begin_slot = AsyncMock(side_effect=lambda symbols, deadline: tuple(symbols))
+        self.data.end_slot = AsyncMock()
+        self.data.fetch_bars.return_value = trading.MarketBars()
+        for minute in range(2):
+            await self.engine._scan(NOW + datetime.timedelta(minutes=minute))
+            self.assertEqual(tuple(self.data.begin_slot.await_args.args[0]), ())
+            self.assertEqual(self.executor.reconcile.await_count, minute + 1)
+            self.data.wait_ready.assert_not_awaited()
+        await self.engine._scan(NOW + datetime.timedelta(minutes=2))
+        self.assertEqual(tuple(self.data.begin_slot.await_args.args[0]), (SYMBOL,))
+        self.data.wait_ready.assert_awaited_once_with(SYMBOL)
+        self.assertEqual(self.executor.reconcile.await_count, 2)
+        self.assertEqual(self.data.end_slot.await_count, 3)
 
     async def test_pending_skips_observation_and_signal(self):
         self.seed(make_observation(timestamp=NOW.timestamp(), earliest_open_timestamp=None),
