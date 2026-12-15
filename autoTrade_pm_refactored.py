@@ -293,9 +293,9 @@ class TradingState:
             )
         self._pending[order.intent.symbol] = order
 
-    def resolve_order(self, symbol, *, durable=False):
+    def resolve_order(self, symbol, *, durable=False, clear_position=False):
         if durable:
-            position = self._positions.get(symbol)
+            position = None if clear_position else self._positions.get(symbol)
             observation = self._observations.get(symbol)
             self._append_order_event(
                 {
@@ -307,6 +307,8 @@ class TradingState:
                     else None,
                 }
             )
+        if clear_position:
+            self._positions.pop(symbol, None)
         self._pending.pop(symbol, None)
 
     def _append_order_event(self, event):
@@ -555,6 +557,7 @@ class ExecutionStatus(str, Enum):
     FILLED = "FILLED"
     FAILED = "FAILED"
     NO_POSITION = "NO_POSITION"
+    ABSENT = "ABSENT"
     UNKNOWN = "UNKNOWN"
 
 
@@ -871,6 +874,8 @@ class BinanceRequestDiagnostics:
             "/papi/v1/um/positionRisk": "positions",
             "/papi/v1/um/leverage": "leverage",
             "/papi/v1/um/order": "order",
+            "/papi/v1/um/openOrders": "open_orders",
+            "/papi/v1/um/algo/openAlgoOrders": "open_algo_orders",
         }
     )
     PERIODS = frozenset(("5m", "15m", "30m", "1h", "2h", "4h", "6h", "12h", "1d"))
@@ -1084,10 +1089,23 @@ class BinanceGateway:
             market_client.rest_api._session.mount("https://", adapter)
             market_client.rest_api._session.mount("http://", adapter)
         self.market_client, self.papi_client = market_client, papi_client
+        papi_client.rest_api._session.hooks["response"].append(self._validate_um_array)
         self._semaphore = asyncio.Semaphore(8)
         self.diagnostics = BinanceRequestDiagnostics()
         for client, service in ((market_client, "fapi"), (papi_client, "papi")):
             self.diagnostics.attach(client.rest_api._session, service)
+
+    @staticmethod
+    def _validate_um_array(response, **kwargs):
+        # SDK 的数组模型会把 {} 解成 []，必须在转换前区分异常响应和空列表。
+        if response.request.method != "GET" or response.status_code >= 400:
+            return
+        if urlsplit(response.url).path in (
+            "/papi/v1/um/openOrders",
+            "/papi/v1/um/algo/openAlgoOrders",
+            "/papi/v1/um/positionRisk",
+        ) and (response.status_code != 200 or not response.content.lstrip().startswith(b"[")):
+            raise ValueError("币安挂单或持仓查询未返回有效数组")
 
     @staticmethod
     def unwrap(data):
@@ -1121,7 +1139,7 @@ class BinanceGateway:
             "maintenance": float(info.get("accountMaintMargin", 0) or 0),
         }
 
-    async def positions(self, symbol=None, position_side=None):
+    async def _position_rows(self, symbol=None):
         args = {"symbol": symbol, "recv_window": 60000} if symbol else {}
         rows = await self.call(
             self.papi_client.rest_api.query_um_position_information, **args
@@ -1132,6 +1150,25 @@ class BinanceGateway:
             for row in rows
         ):
             raise ValueError("币安持仓响应不完整，不能当作空仓")
+        return rows
+
+    async def confirm_no_exposure(self, symbol):
+        """仅明确无挂单且该标的所有方向均为空时允许解除待确认。"""
+        api = self.papi_client.rest_api
+        for query in (api.query_all_current_um_open_orders, api.query_all_current_um_open_algo_orders):
+            orders = await self.call(query, symbol=symbol, recv_window=60000)
+            if not isinstance(orders, list) or orders:
+                return False
+        rows = await self._position_rows(symbol)
+        for row in rows:
+            if row["symbol"] != symbol or row["positionSide"] not in ("LONG", "SHORT", "BOTH"):
+                return False
+            if not Decimal(str(row["positionAmt"])).is_zero():
+                return False
+        return True
+
+    async def positions(self, symbol=None, position_side=None):
+        rows = await self._position_rows(symbol)
         return [
             row
             for row in rows
@@ -2371,6 +2408,7 @@ class BinanceExecutor(TradeExecutor):
     def __init__(self, gateway, market_data, logger, *, leverage=5, health4open=70):
         self.gateway, self.market_data, self.logger = gateway, market_data, logger
         self.leverage, self.health4open = leverage, health4open
+        self._missing_orders: dict[str, str] = {}
 
     def close_quantity(self, symbol, amount, ratio):
         precision = self.market_data.precision(symbol)
@@ -2545,13 +2583,13 @@ class BinanceExecutor(TradeExecutor):
             )
             result = self._response_result(order, response)
             return (
-                await self.reconcile(order)
+                await self.reconcile(order, immediate=True)
                 if result.status == ExecutionStatus.UNKNOWN
                 else result
             )
         except asyncio.CancelledError:
             self.logger.warning(f"{intent.symbol}提交已取消，先查询订单确认结果")
-            return await self.reconcile(order)
+            return await self.reconcile(order, immediate=True)
         except Exception as error:
             if self._definite_rejection(error):
                 self.logger.warning(
@@ -2561,7 +2599,7 @@ class BinanceExecutor(TradeExecutor):
             self.logger.warning(
                 f"{intent.symbol}订单结果待确认({type(error).__name__})，禁止重新提交"
             )
-            return await self.reconcile(order)
+            return await self.reconcile(order, immediate=True)
 
     @classmethod
     def _definite_rejection(cls, error):
@@ -2583,15 +2621,29 @@ class BinanceExecutor(TradeExecutor):
             and (code in cls.DEFINITE_REJECTION_CODES or -1199 <= code <= -1100)
         )
 
-    async def reconcile(self, order):
+    async def reconcile(self, order, *, immediate=False):
+        symbol = order.intent.symbol
+        client_id = order.client_order_id
+        # 先消耗上次证据。查到订单、查询异常或佐证失败均从头累计。
+        previous = self._missing_orders.pop(symbol, None)
         try:
-            response = await self.gateway.query_order(
-                order.intent.symbol, order.client_order_id
-            )
+            response = await self.gateway.query_order(symbol, client_id)
             return self._response_result(order, response)
-        except Exception:
-            self.logger.warning(f"{order.intent.symbol}订单查询未完成，保留待确认状态")
-            return ExecutionResult(ExecutionStatus.UNKNOWN)
+        except BadRequestError as error:
+            if not immediate and client_id and error.status_code == -2013:
+                if previous != client_id:
+                    self._missing_orders[symbol] = client_id
+                else:
+                    try:
+                        if await self.gateway.confirm_no_exposure(symbol):
+                            self.logger.warning(f"{symbol}连续查无原单且已确认无挂单、无仓位")
+                            return ExecutionResult(ExecutionStatus.ABSENT)
+                    except Exception as check_error:
+                        self.logger.warning(f"{symbol}挂单或仓位复核失败:{type(check_error).__name__}")
+            self.logger.warning(f"{symbol}订单查询未完成 code:{error.status_code}，保留待确认状态")
+        except Exception as error:
+            self.logger.warning(f"{symbol}订单查询未完成:{type(error).__name__}，保留待确认状态")
+        return ExecutionResult(ExecutionStatus.UNKNOWN)
 
     async def complete_result(self, order, result):
         if order.intent.kind == ActionKind.OPEN or not result.filled:
@@ -2944,7 +2996,7 @@ class TradingEngine:
             )
         )
 
-    def _commit_fill(self, intent, result, execution_id=""):
+    def _commit_fill(self, intent, result, position, execution_id=""):
         if intent.kind == ActionKind.OPEN:
             self.state.apply(
                 StatePatch(
@@ -2965,17 +3017,8 @@ class TradingEngine:
                     )
                 )
             )
-        elif result.ratio < 1:
-            self.state.apply(
-                StatePatch(
-                    positions=(
-                        (
-                            intent.symbol,
-                            self.strategy.position_after_take_profit(intent, result),
-                        ),
-                    )
-                )
-            )
+        elif intent.take_profit_stage is not None or result.ratio < 1:
+            self.state.apply(StatePatch(positions=((intent.symbol, position),)))
         if intent.kind == ActionKind.CLOSE:
             direction = 1 if intent.position.position_side == PositionSide.LONG else -1
             gain = (result.price - result.entry_price) * direction
@@ -3037,6 +3080,10 @@ class TradingEngine:
         )
         if result.status == ExecutionStatus.UNKNOWN:
             return False
+        if result.status == ExecutionStatus.ABSENT:
+            # 不视作成交，也不触发策略平仓冷却。先落盘再清理本地旧仓。
+            self.state.resolve_order(intent.symbol, durable=durable, clear_position=True)
+            return False
         if result.status == ExecutionStatus.NO_POSITION:
             self._remove_position(intent, context)
             self.state.resolve_order(intent.symbol, durable=durable)
@@ -3044,12 +3091,18 @@ class TradingEngine:
         if not result.filled:
             self.state.resolve_order(intent.symbol, durable=durable)
             return False
+        # 全平后不再有持仓可读；通知与剩余仓位共用本次成交快照。
+        position = intent.position
+        if intent.kind == ActionKind.CLOSE and (
+            intent.take_profit_stage is not None or result.ratio < 1
+        ):
+            position = self.strategy.position_after_take_profit(intent, result)
         # 已确认成交先提交；随后查询或通知取消不能撤销它。
         if (
             not order.client_order_id
             or order.client_order_id not in self._committed_orders
         ):
-            self._commit_fill(intent, result, order.client_order_id)
+            self._commit_fill(intent, result, position, order.client_order_id)
             if order.client_order_id:
                 self._committed_orders.add(order.client_order_id)
         if result.remaining_quantity == 0 and intent.kind == ActionKind.CLOSE:
@@ -3071,26 +3124,21 @@ class TradingEngine:
                 if result.remaining_quantity == 0:
                     if intent.symbol in self.state.snapshot().positions:
                         self._remove_position(intent, context)
-                elif result.ratio >= 1 and result.remaining_quantity is not None:
-                    self.state.apply(
-                        StatePatch(
-                            positions=(
-                                (
-                                    intent.symbol,
-                                    self.strategy.position_after_take_profit(
-                                        intent, result
-                                    ),
-                                ),
-                            )
-                        )
-                    )
+                elif (
+                    result.ratio >= 1
+                    and result.remaining_quantity is not None
+                    and intent.take_profit_stage is None
+                ):
+                    position = self.strategy.position_after_take_profit(intent, result)
+                    self.state.apply(StatePatch(positions=((intent.symbol, position),)))
         finally:
             # 成交后的补查取消也保留已确定状态；全量快照只在日报/退出保存。
             self.state.resolve_order(intent.symbol, durable=durable)
             self._committed_orders.discard(order.client_order_id)
-        position = self.state.snapshot().positions.get(intent.symbol, intent.position)
         if not notify:
             return True
+        if intent.kind == ActionKind.ADD:
+            position = self.state.snapshot().positions.get(intent.symbol, intent.position)
         if intent.kind == ActionKind.OPEN and not self.strategy.SIGNAL_BEFORE_ORDER:
             await self.notifications.send(
                 self.strategy.signal_message(intent),
