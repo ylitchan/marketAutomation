@@ -1,6 +1,7 @@
 import datetime
 import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import AsyncMock, Mock
 
 import autoTrade_pm_refactored as trading
@@ -31,6 +32,130 @@ def make_position(*, strategy=(trading.StrategyTag.BZ, trading.StrategyTag.N)):
         date=20260917,
         strategy=strategy,
     )
+
+
+class AUTOARailTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.strategy = trading.AUTOA(Mock())
+        self.bz = (trading.StrategyTag.BZ,)
+        self.held = make_position(strategy=self.bz).model_copy(
+            update={"take_profit": 130}
+        )
+
+    @staticmethod
+    def bars(price, mid=100):
+        return trading.MarketBars(
+            tuple(range(20)),
+            (75,) * 19 + (90,),
+            (85,) * 19 + (mid + 20,),
+            (70,) * 19 + (mid - 20,),
+            (80,) * 19 + (price,),
+            tuple(range(1, 20)) + (1000,),
+        )
+
+    async def manage(self, held, price, mid=100, *, exit_only=False):
+        return await self.strategy.manage_position(
+            SYMBOL,
+            self.bars(price, mid),
+            trading.StateSnapshot(
+                {SYMBOL: held}, {SYMBOL: make_observation(strategy=self.bz)}
+            ),
+            trading.MarketContext(now=NOW, exit_only=exit_only),
+        )
+
+    async def test_open_strict_boundary_and_fixed_sign_after_reload(self):
+        for price, sign, stop in ((109, -1, 90), (110, -1, 90), (115, 1, 110)):
+            with self.subTest(price=price), tempfile.TemporaryDirectory() as tmp:
+                obs = make_observation(strategy=self.bz).model_copy(
+                    update={"earliest_open_timestamp": None}
+                )
+                decision = await self.strategy.evaluate_signal(
+                    SYMBOL,
+                    self.bars(price),
+                    trading.StateSnapshot({}, {SYMBOL: obs}),
+                    trading.MarketContext(now=NOW - datetime.timedelta(days=1)),
+                )
+                held = decision.intent.position
+                self.assertEqual(
+                    (held.stop_loss, held.stop_atr_sign, held.take_profit),
+                    (stop, sign, 130),
+                )
+                self.assertEqual(held.guard.volume, 8)
+                state = trading.TradingState("AUTOA", f"{tmp}/state.json")
+                Path(state.filename).write_text("{}", encoding="utf-8")
+                state.load()
+                state.apply(trading.StatePatch(positions=((SYMBOL, held),)))
+                state.save()
+                state.load()
+                held = state.snapshot().positions[SYMBOL]
+                check = await self.manage(held, 112, 103, exit_only=True)
+                updated = dict(check.patch.positions)[SYMBOL]
+                self.assertEqual(updated.stop_atr_sign, sign)
+                self.assertAlmostEqual(updated.stop_loss, 103 + sign * 10.3)
+                if sign == 1:
+                    self.assertEqual(
+                        check.intent.position.close_reason, "移动止损(轨道)"
+                    )
+                    self.assertEqual(check.intent.position.stop_loss, updated.stop_loss)
+                else:
+                    self.assertIsNone(check.intent)
+                    later = await self.manage(updated, 112, 98)
+                    self.assertEqual(
+                        dict(later.patch.positions)[SYMBOL].stop_loss, updated.stop_loss
+                    )
+
+    async def test_legacy_stop_precedes_add_volume_and_profit(self):
+        for price, mid in ((89, 100), (130, 145)):
+            held = self.held.model_copy(update={"guard": trading.VolumeStop(volume=19)})
+            check = await self.manage(held, price, mid)
+            self.assertEqual(check.intent.position.close_reason, "移动止损(轨道)")
+            self.assertEqual(check.intent.position.stop_atr_sign, -1)
+            self.assertEqual(check.intent.ratio, 1)
+            self.assertIn(SYMBOL, dict(check.patch.observations))
+
+    async def test_add_inherits_tightened_rail(self):
+        check = await self.manage(self.held, 89, 95)
+        self.assertEqual(check.intent.kind, trading.ActionKind.ADD)
+        executor = trading.AshareExecutor()
+        result = await executor.submit(await executor.prepare(check.intent))
+        added = self.strategy.position_after_add(check.intent, result)
+        self.assertEqual((added.stop_loss, added.stop_atr_sign), (85.5, -1))
+        self.assertEqual(added.entry_price, 94.5)
+
+    async def test_decay_and_no_rail_change_for_n(self):
+        for held in (
+            self.held,
+            make_position().model_copy(update={"take_profit": 130}),
+        ):
+            check = await self.manage(held, 100)
+            updated = dict(check.patch.positions)[SYMBOL]
+            self.assertAlmostEqual(updated.take_profit, 129.97)
+            self.assertEqual(
+                updated.stop_loss, 80 if trading.StrategyTag.N in held.strategy else 90
+            )
+        n = make_position().model_copy(update={"stop_loss": 110})
+        check = await self.manage(n, 110)
+        self.assertEqual(check.intent.position.close_reason, "止盈")
+
+    async def test_market_exceptions_and_volume_boundary(self):
+        today = self.held.model_copy(update={"date": 20260918})
+        check = await self.manage(today, 89)
+        self.assertIsNone(check.intent)
+        self.assertFalse(check.patch.positions)
+        guard = trading.VolumeStop(volume=19)
+        check = await self.manage(self.held.model_copy(update={"guard": guard}), 100)
+        self.assertEqual(check.intent.position.close_reason, "成交量止损")
+        check = await self.manage(
+            make_position().model_copy(update={"guard": guard}), 90
+        )
+        self.assertIsNone(check.intent)
+        updated = dict(check.patch.positions)[SYMBOL]
+        self.assertEqual(updated.stop_loss, 80)
+        self.assertIsNone(updated.stop_atr_sign)
+        self.strategy.calculate_atr = Mock(return_value=0)
+        check = await self.manage(self.held, 80)
+        self.assertEqual(check.intent.position.stop_loss, 80)
+        self.assertEqual(check.intent.position.close_reason, "初始止损")
 
 
 class AUTOAObservationCloseTests(unittest.TestCase):

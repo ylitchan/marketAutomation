@@ -127,6 +127,151 @@ class AUTOBNOIThresholdTests(unittest.IsolatedAsyncioTestCase):
         self.data.lsr_1h.assert_not_awaited()
 
 
+class AUTOBNRailTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.data = Mock()
+        self.data.recovery_symbols.return_value = ()
+        self.data.basis_rate = AsyncMock(return_value=0.0)
+        self.data.oi_5m = AsyncMock(return_value=[{"sumOpenInterest": 500}])
+        self.data.oi_history = AsyncMock(return_value=None)
+        self.strategy = trading.AUTOBN(self.data)
+        self.strategy.check_side = AsyncMock(return_value=(True, None, 100))
+        self.strategy.calculate_atr = Mock(return_value=10)
+        self.context = trading.MarketContext(now=NOW)
+
+    async def enter(self, price):
+        obs = make_observation(
+            earliest_open_timestamp=None,
+            strategy=(
+                trading.StrategyTag.BZ if price > 100 else trading.StrategyTag.BD,
+            ),
+        )
+        decision = await self.strategy.evaluate_signal(
+            SYMBOL,
+            make_bars(close=price),
+            trading.StateSnapshot({}, {SYMBOL: obs}),
+            self.context,
+        )
+        return decision.intent.position
+
+    async def manage(self, held, price, mid):
+        bars = replace(
+            make_bars(close=price), highs=(mid + 20,) * 30, lows=(mid - 20,) * 30
+        )
+        return await self.strategy.manage_position(
+            SYMBOL, bars, trading.StateSnapshot({SYMBOL: held}, {}), self.context
+        )
+
+    async def test_strict_entry_and_fixed_rail(self):
+        for price, sign, target in (
+            (110, -1, 130),
+            (115, 1, 130),
+            (90, 1, 70),
+            (85, -1, 70),
+        ):
+            with self.subTest(price=price):
+                held = await self.enter(price)
+                self.assertEqual(held.stop_loss, 100 + sign * 10)
+                self.assertEqual(held.stop_atr_sign, sign)
+                self.assertEqual(held.take_profit, target)
+                direction = 1 if price > 100 else -1
+                decision = await self.manage(
+                    held, price + direction * 2, 100 + direction * 8
+                )
+                if sign == direction:
+                    self.assertEqual(decision.intent.kind, trading.ActionKind.CLOSE)
+                    self.assertEqual(decision.intent.ratio, 1)
+                else:
+                    self.assertIsNone(decision.intent)
+                updated = dict(decision.patch.positions)[SYMBOL]
+                self.assertEqual(updated.stop_loss, held.stop_loss + direction * 8)
+                self.assertEqual(updated.stop_atr_sign, sign)
+
+    async def test_profit_activation_and_no_loosening(self):
+        for d in (1, -1):
+            held = await self.enter(100 + 2 * d)
+            decision = await self.manage(held, 100 + 10 * d, 100)
+            self.assertEqual(decision.intent.ratio, 0.7)
+            self.assertEqual(decision.intent.position.stop_loss, held.stop_loss)
+            filled = trading.ExecutionResult(trading.ExecutionStatus.FILLED, ratio=0.7)
+            after = self.strategy.position_after_take_profit(decision.intent, filled)
+            self.assertEqual(after.stop_loss, 100 + 6 * d)
+            self.assertEqual(after.stop_atr_sign, -d)
+            self.assertEqual(after.tp_count, 1)
+            next_check = await self.manage(after, 100 + 14 * d, 100)
+            updated = dict(next_check.patch.positions)[SYMBOL]
+            self.assertEqual(updated.stop_loss, 100 + 8 * d)
+            pullback = await self.manage(updated, 100 + 9 * d, 100)
+            self.assertEqual(
+                dict(pullback.patch.positions)[SYMBOL].stop_loss, updated.stop_loss
+            )
+            regular = replace(
+                decision.intent, position=updated, take_profit_stage="regular"
+            )
+            self.assertEqual(
+                self.strategy.position_after_take_profit(regular, filled).stop_loss,
+                updated.stop_loss,
+            )
+            added = self.strategy.position_after_add(
+                replace(regular, kind=trading.ActionKind.ADD),
+                replace(filled, average_price=101),
+            )
+            self.assertEqual(
+                (added.stop_loss, added.stop_atr_sign), (updated.stop_loss, -d)
+            )
+
+    async def test_ordinary_rail_never_switches_after_breakout(self):
+        for d in (1, -1):
+            held = await self.enter(100 + 10 * d)
+            decision = await self.manage(held, 100 + 14 * d, 100 + 2 * d)
+            self.assertIsNone(decision.intent)
+            updated = dict(decision.patch.positions)[SYMBOL]
+            self.assertEqual(updated.stop_loss, 100 - 8 * d)
+            self.assertEqual(updated.stop_atr_sign, -d)
+
+    async def test_account_recovery_uses_ordinary_rail(self):
+        self.data.recovery_symbols.return_value = (SYMBOL,)
+        self.strategy._recovery_oi_threshold = AsyncMock(return_value=(200, 100))
+        for side, d in (("LONG", 1), ("SHORT", -1)):
+            self.data.gateway.positions = AsyncMock(
+                return_value=[
+                    {"symbol": SYMBOL, "positionSide": side, "entryPrice": 100 + 15 * d}
+                ]
+            )
+            decision = await self.strategy.evaluate_signal(
+                SYMBOL,
+                make_bars(close=100 + 15 * d),
+                trading.StateSnapshot({}, {}),
+                self.context,
+            )
+            held = dict(decision.patch.positions)[SYMBOL]
+            self.assertEqual((held.stop_atr_sign, held.stop_loss), (-d, 100 - 10 * d))
+
+    async def test_first_regular_fill_but_not_non_profit_remainder(self):
+        held = await self.enter(98)
+        intent = trading.TradeIntent(trading.ActionKind.CLOSE, SYMBOL, held, 90, 10)
+        result = trading.ExecutionResult(trading.ExecutionStatus.FILLED, ratio=0.7)
+        for stage, expected in ((None, 110), ("regular", 94)):
+            after = self.strategy.position_after_take_profit(
+                replace(intent, take_profit_stage=stage), result
+            )
+            self.assertEqual(after.stop_loss, expected)
+
+    async def test_stricter_rail_and_missing_atr(self):
+        for d in (1, -1):
+            self.strategy.calculate_atr.return_value = 10
+            held = (await self.enter(100 + 15 * d)).model_copy(update={"tp_count": 1})
+            decision = await self.manage(held, 100 + 25 * d, 100 + 12 * d)
+            self.assertEqual(
+                dict(decision.patch.positions)[SYMBOL].stop_loss, 100 + 22 * d
+            )
+            self.strategy.calculate_atr.return_value = 0
+            decision = await self.manage(held, 100 + 25 * d, 100 + 26 * d)
+            self.assertEqual(
+                dict(decision.patch.positions)[SYMBOL].stop_loss, 100 + 20 * d
+            )
+
+
 class AUTOBNInitialPriceStopTests(unittest.IsolatedAsyncioTestCase):
     async def test_long_price_stop_before_and_after_take_profit(self):
         for count, price, stop, reason in (
@@ -164,17 +309,19 @@ class AUTOBNInitialPriceStopTests(unittest.IsolatedAsyncioTestCase):
 
 
 class AUTOBNAddBoundaryTests(unittest.IsolatedAsyncioTestCase):
-    async def test_long_uses_entry_regardless_of_hl2_and_strict_boundary(self):
-        await self.check_cases(trading.PositionSide.LONG,
-                               ((90.0, 90.0, True), (90.0, 85.0, True),
-                                (90.0, 84.0, True), (110.0, 95.0, False),
-                                (110.0, 94.0, True)))
+    async def test_long_add_boundary_and_price_stop_priority(self):
+        await self.check_cases(trading.PositionSide.LONG, (
+            (90, 90, trading.ActionKind.ADD), (90, 85, trading.ActionKind.CLOSE),
+            (90, 84, trading.ActionKind.CLOSE), (110, 95, trading.ActionKind.CLOSE),
+            (110, 94, trading.ActionKind.CLOSE), (95, 95, None), (95, 94, trading.ActionKind.ADD),
+        ))
 
-    async def test_short_uses_entry_regardless_of_hl2_and_strict_boundary(self):
-        await self.check_cases(trading.PositionSide.SHORT,
-                               ((110.0, 110.0, True), (110.0, 115.0, True),
-                                (110.0, 116.0, True), (90.0, 105.0, False),
-                                (90.0, 106.0, True)))
+    async def test_short_add_boundary_and_price_stop_priority(self):
+        await self.check_cases(trading.PositionSide.SHORT, (
+            (110, 110, trading.ActionKind.ADD), (110, 115, trading.ActionKind.CLOSE),
+            (110, 116, trading.ActionKind.CLOSE), (90, 105, trading.ActionKind.CLOSE),
+            (90, 106, trading.ActionKind.CLOSE), (105, 105, None), (105, 106, trading.ActionKind.ADD),
+        ))
 
     async def check_cases(self, side, cases):
         data = Mock()
@@ -189,7 +336,7 @@ class AUTOBNAddBoundaryTests(unittest.IsolatedAsyncioTestCase):
                       else trading.StrategyTag.BD,),
             guard=trading.OIStop(open_interest=100.0),
         )
-        for midprice, price, should_add in cases:
+        for midprice, price, expected in cases:
             with self.subTest(side=side, midprice=midprice, price=price):
                 bars = replace(make_bars(close=price),
                                highs=(midprice + 30.0,) * 30,
@@ -200,11 +347,17 @@ class AUTOBNAddBoundaryTests(unittest.IsolatedAsyncioTestCase):
                         SYMBOL, bars, trading.StateSnapshot({SYMBOL: held}, {}),
                         trading.MarketContext(now=NOW),
                     )
-                if should_add:
-                    self.assertEqual(decision.intent.kind, trading.ActionKind.ADD)
-                    self.assertEqual(decision.intent.position, held)
-                else:
+                sign = -1 if side == trading.PositionSide.LONG else 1
+                updated = dict(decision.patch.positions)[SYMBOL]
+                self.assertEqual(updated.stop_atr_sign, sign)
+                self.assertEqual(updated.stop_loss, midprice + sign * 5)
+                if expected is None:
                     self.assertIsNone(decision.intent)
+                else:
+                    self.assertEqual(decision.intent.kind, expected)
+                    self.assertEqual(decision.intent.position.stop_loss, updated.stop_loss)
+                    if expected == trading.ActionKind.CLOSE:
+                        self.assertEqual(decision.intent.ratio, 1)
 
 
 class AUTOBNPostProfitOITrackingTests(unittest.IsolatedAsyncioTestCase):
@@ -227,6 +380,115 @@ class AUTOBNPostProfitOITrackingTests(unittest.IsolatedAsyncioTestCase):
             trading.StateSnapshot({SYMBOL: held or self.held}, {}),
             trading.MarketContext(now=NOW),
         )
+
+    async def test_bad_oi_keeps_tightened_stop_for_next_pullback(self):
+        self.data.oi_5m.return_value = [{"sumOpenInterest": None}]
+        decision = await self.check(price=120)
+        self.assertIsNone(decision.intent)
+        held = dict(decision.patch.positions)[SYMBOL]
+        self.assertEqual((held.stop_loss, held.guard.open_interest), (110, 180))
+        exit_decision = await self.check(held, price=108)
+        self.assertEqual(exit_decision.intent.position.close_reason, "止盈后价格止损")
+        self.assertEqual(self.data.oi_5m.await_count, 1)
+
+    async def test_bad_oi_allows_add_without_false_exit(self):
+        held = self.held.model_copy(update={"entry_price": 110, "tp_count": 0})
+        for response in (
+            None,
+            [],
+            [{}],
+            TimeoutError(),
+            *(
+                [{"sumOpenInterest": v}]
+                for v in (None, "bad", 0, -1, True, "nan", "inf")
+            ),
+        ):
+            with self.subTest(response=response):
+                self.data.oi_5m = AsyncMock(side_effect=[response])
+                decision = await self.check(held)
+                self.assertEqual(decision.intent.kind, trading.ActionKind.ADD)
+                self.assertEqual(dict(decision.patch.positions)[SYMBOL].stop_loss, 98)
+        self.data.oi_5m = AsyncMock(side_effect=asyncio.CancelledError)
+        with self.assertRaises(asyncio.CancelledError):
+            await self.check(held)
+
+    async def test_stale_oi_allows_add_and_unregistered_recovery(self):
+        gateway = Mock()
+        data = trading.BinanceMarketData(gateway, Mock())
+        self.strategy = trading.AUTOBN(data)
+        boundary = int(NOW.timestamp() * 1000)
+        stale = [{"timestamp": boundary - 300000, "sumOpenInterest": "50"}]
+        data.cache.oi_5m[SYMBOL] = stale
+        data.oi_history = AsyncMock(
+            return_value=[{"sumOpenInterest": v} for v in [99, 101] * 15]
+        )
+        with patch.object(trading.time, "time", return_value=NOW.timestamp()):
+            for guard in (self.held.guard, None):
+                held = self.held.model_copy(
+                    update={"entry_price": 110, "tp_count": 0, "guard": guard}
+                )
+                for response in (TimeoutError(), [], stale):
+                    gateway.call = AsyncMock(side_effect=[response])
+                    decision = await self.check(held)
+                    self.assertEqual(decision.intent.kind, trading.ActionKind.ADD)
+                    self.assertEqual(
+                        dict(decision.patch.positions)[SYMBOL].stop_loss, 98
+                    )
+            data.cache.oi_5m[SYMBOL] = [
+                {"timestamp": boundary - 300000, "sumOpenInterest": "500"}
+            ]
+            gateway.positions = AsyncMock(
+                return_value=[
+                    {"symbol": SYMBOL, "positionSide": "LONG", "entryPrice": 100}
+                ]
+            )
+            gateway.call = AsyncMock(side_effect=TimeoutError())
+            data.require_position_recovery(SYMBOL)
+            recovered = await self.strategy.evaluate_signal(
+                SYMBOL,
+                replace(make_bars(), highs=(101,) * 30, lows=(99,) * 30),
+                trading.StateSnapshot({}, {}),
+                trading.MarketContext(now=NOW),
+            )
+            self.assertEqual(
+                dict(recovered.patch.positions)[SYMBOL].strategy,
+                (trading.StrategyTag.N,),
+            )
+            data.cache.oi_5m[SYMBOL] = [
+                {"timestamp": boundary, "sumOpenInterest": "500"}
+            ]
+            gateway.call.reset_mock()
+            self.assertEqual(
+                (await self.check(held)).intent.kind, trading.ActionKind.ADD
+            )
+            gateway.call.assert_not_awaited()
+
+    async def test_oi_timeout_keeps_decay_and_rail_limits(self):
+        self.data.oi_5m.side_effect = TimeoutError()
+        for guard in (self.held.guard, None):
+            for target, expected in ((105, 104.9995), (200, 106)):
+                with self.subTest(guard=guard, target=target):
+                    held = self.held.model_copy(
+                        update={"guard": guard, "tp_count": 0, "take_profit": target}
+                    )
+                    decision = await self.check(held)
+                    self.assertIsNone(decision.intent)
+                    updated = dict(decision.patch.positions)[SYMBOL]
+                    self.assertAlmostEqual(updated.take_profit, expected)
+                    self.assertEqual((updated.stop_loss, updated.guard), (98, guard))
+
+    async def test_hourly_failure_does_not_block_add_but_conflict_does(self):
+        self.data.oi_history.side_effect = TimeoutError()
+        for guard in (self.held.guard, None):
+            held = self.held.model_copy(update={"guard": guard, "entry_price": 110})
+            decision = await self.check(held)
+            self.assertEqual(decision.intent.kind, trading.ActionKind.ADD)
+            self.assertEqual(decision.intent.position.guard, guard)
+        self.data.recovery_symbols.return_value = (SYMBOL,)
+        self.data.oi_5m.side_effect = TimeoutError()
+        decision = await self.check(self.held.model_copy(update={"entry_price": 110}))
+        self.assertIsNone(decision.intent)
+        self.assertEqual(dict(decision.patch.positions)[SYMBOL].stop_loss, 98)
 
     async def test_each_check_raises_guard_without_another_take_profit(self):
         held = self.held
@@ -263,9 +525,10 @@ class AUTOBNPostProfitOITrackingTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_profit_and_add_intents_keep_updated_guard(self):
         for price, kind, reason in ((210.0, trading.ActionKind.CLOSE, "止盈"),
-                                     (90.0, trading.ActionKind.ADD, "")):
+                                     (100.0, trading.ActionKind.ADD, "")):
             with self.subTest(price=price):
-                decision = await self.check(price=price)
+                held = self.held.model_copy(update={"entry_price": 110})
+                decision = await self.check(held, price=price)
                 self.assertEqual(decision.intent.kind, kind)
                 self.assertEqual(decision.intent.position.close_reason, reason)
                 self.assertEqual(decision.intent.position.guard.open_interest, 180.0)

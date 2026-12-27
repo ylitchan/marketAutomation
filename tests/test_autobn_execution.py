@@ -115,6 +115,25 @@ class ExecutionTests(unittest.IsolatedAsyncioTestCase):
                         await self.executor.prepare(replace(intent, position=invalid))
                     )
 
+    async def test_first_protection_only_after_confirmed_fill_and_reload(self):
+        self.assertNotIn("stop_atr_sign", self.state.serialize()["POSITIONS"][SYMBOL])
+        held = self.held.model_copy(update={"stop_atr_sign": 1, "tp_count": 0})
+        self.state.apply(t.StatePatch(positions=((SYMBOL, held),)))
+        intent = t.TradeIntent(t.ActionKind.CLOSE, SYMBOL, held, 110, 2, 0.7, "first")
+        order = replace(self.order, intent=intent)
+        self.state.remember_order(order, durable=True)
+        self.state.save()
+        restored = self.reload()
+        self.assertEqual(restored.pending_order(SYMBOL).intent.position.stop_atr_sign, 1)
+        self.assertEqual(restored.snapshot().positions[SYMBOL].stop_atr_sign, 1)
+        for status in (t.ExecutionStatus.UNKNOWN, t.ExecutionStatus.FAILED):
+            await self.engine._finish_execution(order, t.ExecutionResult(status), self.context)
+            self.assertEqual(self.state.snapshot().positions[SYMBOL], held)
+        self.held = held
+        await self.close(0.7, 1, "first")
+        after = self.reload().snapshot().positions[SYMBOL]
+        self.assertEqual((after.stop_loss, after.stop_atr_sign, after.tp_count), (105, 1, 1))
+
     async def test_missing_twice_no_orders_no_position_resolves_across_restart(self):
         self.state.remember_order(self.order, durable=True)
         self.state.save()

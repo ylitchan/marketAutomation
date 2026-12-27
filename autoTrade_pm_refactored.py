@@ -57,7 +57,7 @@ from binance_sdk_derivatives_trading_portfolio_margin.rest_api.models import (
 from binance_sdk_derivatives_trading_usds_futures.derivatives_trading_usds_futures import (
     DerivativesTradingUsdsFutures,
 )
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 from dotenv import load_dotenv
 from requests.adapters import HTTPAdapter
 
@@ -127,6 +127,7 @@ class Position(BaseModel):
     date: int
     strategy: tuple[StrategyTag, ...]
     tp_count: int = 0
+    stop_atr_sign: Literal[-1, 1] | None = Field(default=None, exclude_if=lambda v: v is None)
     guard: OIStop | VolumeStop | None = None
     close_reason: str = ""
     long_short_ratio: str = ""
@@ -1765,13 +1766,16 @@ class BinanceMarketData(MarketData):
         cached_ms = cls._bar_timestamp_ms(cached[-1])
         return cached_ms is None or fetched_ms > cached_ms
 
-    async def oi_5m(self, symbol):
-        return await self._get_5m_data(
+    async def oi_5m(self, symbol, *, require_current=False):
+        rows = await self._get_5m_data(
             symbol,
             self.cache.oi_5m,
             self.gateway.market_client.rest_api.open_interest_statistics,
             "持仓量",
         )
+        if require_current and rows and not self._is_current_5m_bar(rows[-1]):
+            return None
+        return rows
 
     async def _get_5m_data(self, symbol, cache, api_method, data_name):
         """缓存已是当期那根就不拉；否则拉回来比时间戳，更新才换缓存，最后都用缓存。"""
@@ -2722,6 +2726,9 @@ class MarketStrategy(ABC):
     DAILY_MINUTE = 0
     SHARES_PER_ORDER = 100
 
+    TAKE_PROFIT_ATR_FACTOR = 3.0
+    STOP_LOSS_ATR_FACTOR = 1.0
+
     def __init__(self, data):
         self.data = data
 
@@ -2764,6 +2771,20 @@ class MarketStrategy(ABC):
     async def build_daily_report(
         self, now, state: StateSnapshot
     ) -> TradeNotification: ...
+
+    def initial_rails(self, bars, direction, atr):
+        mid = bars.midprice
+        tight_rail = mid + direction * atr * self.STOP_LOSS_ATR_FACTOR
+        breakout = bars.price > tight_rail if direction == 1 else bars.price < tight_rail
+        sign = direction if breakout else -direction
+        target, stop = self.calc_stop_profit_loss(mid, direction, atr, sign)
+        return target, stop, sign
+
+    def calc_stop_profit_loss(self, mid, direction, atr, stop_sign):
+        return (
+            mid + direction * atr * self.TAKE_PROFIT_ATR_FACTOR,
+            mid + stop_sign * atr * self.STOP_LOSS_ATR_FACTOR,
+        )
 
     def observation_after_open(self, intent):
         return intent.observation
@@ -3196,8 +3217,6 @@ class AUTOBN(MarketStrategy):
     SIGNAL_CHANNEL = "feishu"
     SIGNAL_BEFORE_ORDER = True
     ATR_PERIOD = 7
-    TAKE_PROFIT_ATR_FACTOR = 3.0
-    STOP_LOSS_ATR_FACTOR = 1.0
     ATR_HL2_CAP_RATIO = 0.1
     ATR_TRIGGER_CAP_RATIO = 0.05
     MIN_ATR_TRIGGER = 1e-8
@@ -3208,7 +3227,6 @@ class AUTOBN(MarketStrategy):
     BD_OBSERVATION_TIMEOUT_SECONDS = 7 * 86400
     REOPEN_COOLDOWN_SECONDS = 86400
     PARTIAL_CLOSE_RATIO = 0.7
-    TRAILING_STOP_PROFIT_RATIO = 0.7
     BASIS_RATE_THRESHOLD = 0.02
     BD_OI_DRAWDOWN_RATIO = 0.1
     CHEBYSHEV_EXTREME_THRESHOLD = 0.01
@@ -3354,9 +3372,10 @@ class AUTOBN(MarketStrategy):
         if not passed:
             return Decision()
         atr = self.calculate_atr(bars)
-        target, stop = self.calc_stop_profit_loss(bars.midprice, is_long, atr)
-        if target == 0 and stop == 0:
+        if not math.isfinite(atr) or atr <= 0:
             return Decision()
+        direction = 1 if is_long else -1
+        target, stop, sign = self.initial_rails(bars, direction, atr)
         basis = await self.data.basis_rate(symbol)
         tags = obs.strategy
         if (
@@ -3374,6 +3393,7 @@ class AUTOBN(MarketStrategy):
         held = Position(
             take_profit=target,
             stop_loss=stop,
+            stop_atr_sign=sign,
             position_side=side,
             entry_price=bars.price,
             name=symbol,
@@ -3401,27 +3421,27 @@ class AUTOBN(MarketStrategy):
         held = state.positions[symbol]
         is_long = held.position_side == PositionSide.LONG
         price, atr = bars.price, self.calculate_atr(bars)
-        upper, lower = (
-            self.calc_stop_profit_loss(bars.midprice, is_long, atr)
-            if atr > 0
-            else (bars.midprice, bars.midprice)
-        )
+        direction = 1 if is_long else -1
+        # 旧仓缺少开仓行情，不能按当前价格重新判断是否突破。
+        sign = held.stop_atr_sign or -direction
+        mid = bars.midprice
+        if math.isfinite(atr) and atr > 0:
+            target, rail = self.calc_stop_profit_loss(mid, direction, atr, sign)
+        else:
+            target, rail = mid, None
+        stop = self._tightened_stop(held, price, rail, protect=held.tp_count > 0)
         patch = StatePatch()
-        if (held.take_profit == 0 or held.stop_loss == 0) and atr > 0:
+        repair_target = held.take_profit == 0 and rail is not None
+        if stop != held.stop_loss or repair_target or held.stop_atr_sign is None:
             held = held.model_copy(
                 update={
-                    "take_profit": upper,
-                    "stop_loss": lower
-                    if not is_long or held.stop_loss == 0
-                    else held.stop_loss,
+                    "take_profit": target if repair_target else held.take_profit,
+                    "stop_loss": stop,
+                    "stop_atr_sign": sign,
                 }
             )
             patch = StatePatch(positions=((symbol, held),))
-        price_stop = (
-            (held.stop_loss > 0 and price <= held.stop_loss)
-            if is_long
-            else price >= held.stop_loss
-        )
+        price_stop = stop > 0 and (price <= stop if is_long else price >= stop)
         if (
             not price_stop
             and is_long
@@ -3453,22 +3473,18 @@ class AUTOBN(MarketStrategy):
         ratio = 1.0
         stage = None
         if price_stop:
-            if is_long:
-                reason = "止盈后价格止损" if held.tp_count > 0 else "初始止损"
-            else:
-                reason = held.close_reason or "初始止损"
+            reason = "止盈后价格止损" if held.tp_count > 0 else "初始止损"
         else:
             tp = price >= held.take_profit if is_long else price <= held.take_profit
             first = False
             if held.tp_count < 1:
-                direction = 1 if is_long else -1
-                target = self._first_take_profit_target(
+                first_distance = self._first_take_profit_target(
                     held.entry_price,
                     (held.take_profit - held.entry_price) * direction,
                     atr,
                 )
                 first = (
-                    target > 0 and (price - held.entry_price) * direction >= target
+                    first_distance > 0 and (price - held.entry_price) * direction >= first_distance
                 ) or (is_long and tp)
             if first or tp:
                 reason = "首次止盈" if first else "止盈"
@@ -3480,9 +3496,15 @@ class AUTOBN(MarketStrategy):
                 and math.isfinite(held.guard.open_interest)
                 and held.guard.open_interest > 0
             ):
-                oi = await self.data.oi_5m(symbol)
-                if oi and float(oi[-1]["sumOpenInterest"]) <= held.guard.open_interest:
-                    reason = "OI止损"
+                try:
+                    latest = await self._stop_oi(symbol, require_current=True)
+                except Exception as error:
+                    self.data.logger.warning(
+                        f"{symbol} 5m OI不可用，跳过本轮OI止损判断:{type(error).__name__}"
+                    )
+                else:
+                    if latest <= held.guard.open_interest:
+                        reason = "OI止损"
         if reason:
             return Decision(
                 patch,
@@ -3508,8 +3530,13 @@ class AUTOBN(MarketStrategy):
         ):
             try:
                 latest, threshold = await self._recovery_oi_threshold(
-                    symbol, context.now
+                    symbol, context.now, require_current=True
                 )
+            except Exception as error:
+                self.data.logger.warning(
+                    f"{symbol} OI止损阈值恢复失败，跳过本轮OI止损判断:{type(error).__name__}"
+                )
+            else:
                 held = held.model_copy(
                     update={"guard": OIStop(open_interest=threshold)}
                 )
@@ -3528,11 +3555,6 @@ class AUTOBN(MarketStrategy):
                             atr,
                         ),
                     )
-            except Exception as error:
-                self.data.logger.error(
-                    f"{symbol} OI止损阈值恢复失败，暂停加仓并待下轮重试:{error}"
-                )
-                return Decision(patch)
         if (
             price < held.entry_price - atr
             if is_long
@@ -3541,10 +3563,9 @@ class AUTOBN(MarketStrategy):
             return Decision(
                 patch, TradeIntent(ActionKind.ADD, symbol, held, price, atr)
             )
-        direction = 1 if is_long else -1
         gap = (held.take_profit - held.entry_price) * direction
         decay = gap * self.STOP_LOSS_DECAY_PER_MINUTE * (1 + held.tp_count)
-        candidates = [held.take_profit - direction * decay, upper]
+        candidates = [held.take_profit - direction * decay, target]
         if held.dca_count:
             candidates.append(
                 held.entry_price
@@ -3555,30 +3576,8 @@ class AUTOBN(MarketStrategy):
             if is_long
             else min(max(candidates), held.entry_price)
         )
-        updates = {"take_profit": target}
-        if not is_long:
-            profit = held.entry_price - price
-            protect = held.tp_count > 0 or profit >= self._first_take_profit_target(
-                held.entry_price, gap, atr
-            )
-            stop = (
-                held.entry_price - profit * self.TRAILING_STOP_PROFIT_RATIO
-                if protect
-                else lower
-            )
-            stop = min(held.stop_loss, stop)
-            if stop != held.stop_loss:
-                updates.update(
-                    stop_loss=stop,
-                    close_reason=(
-                        "止盈后追踪止损" if held.tp_count > 0 else "追踪止损(保护盈利)"
-                    )
-                    if protect
-                    else "移动止损(轨道)",
-                )
-        return Decision(
-            StatePatch(positions=((symbol, held.model_copy(update=updates)),))
-        )
+        held = held.model_copy(update={"take_profit": target})
+        return Decision(StatePatch(positions=((symbol, held),)))
 
     @staticmethod
     def _inherit_same_side_cooldown(new, previous):
@@ -3686,27 +3685,20 @@ class AUTOBN(MarketStrategy):
 
     def position_after_take_profit(self, intent, result):
         held = intent.position
+        direction = 1 if held.position_side == PositionSide.LONG else -1
         target, stop = held.take_profit, held.stop_loss
-        is_long = held.position_side == PositionSide.LONG
-        if intent.atr > 0:
-            upper, lower = self.calc_stop_profit_loss(intent.price, is_long, intent.atr)
-            if upper > 0 and lower > 0:
-                target = upper
-                if not is_long:
-                    stop = lower
         if intent.take_profit_stage == "first":
             distance = min(intent.atr, intent.price * self.ATR_TRIGGER_CAP_RATIO)
-            if is_long:
-                target = intent.price + distance
-            else:
-                stop = min(
-                    stop,
-                    held.entry_price
-                    - (intent.price - held.entry_price)
-                    * -1
-                    * self.TRAILING_STOP_PROFIT_RATIO,
-                )
-                target = intent.price - distance
+            target = intent.price + direction * distance
+        elif intent.atr > 0:
+            # 保留原有重建有效性检查，不用信号价重置持仓止损。
+            candidate, boundary = self.calc_stop_profit_loss(
+                intent.price, direction, intent.atr, -direction
+            )
+            if candidate > 0 and boundary > 0:
+                target = candidate
+        if held.tp_count == 0 and intent.take_profit_stage is not None:
+            stop = self._tightened_stop(held, intent.price, None, protect=True)
         return held.model_copy(
             update={
                 "take_profit": target,
@@ -3830,14 +3822,25 @@ class AUTOBN(MarketStrategy):
             raise ValueError("计算出的OI止损阈值无效")
         return threshold
 
-    async def _recovery_oi_threshold(self, symbol, now):
-        current = await self.data.oi_5m(symbol)
+    async def _stop_oi(self, symbol, *, require_current):
+        rows = await self.data.oi_5m(symbol, require_current=require_current)
+        if not rows:
+            raise ValueError("缺少5m OI")
+        raw = rows[-1]["sumOpenInterest"]
+        if isinstance(raw, bool):
+            raise ValueError("5m OI不是数值")
+        latest = float(raw)
+        if not 0 < latest < math.inf:
+            raise ValueError("5m OI必须为有限正数")
+        return latest
+
+    async def _recovery_oi_threshold(self, symbol, now, *, require_current=False):
+        latest = await self._stop_oi(symbol, require_current=require_current)
         history = await self.data.oi_history(symbol, now, "1h")
-        if not current or not history or len(history) < self.OI_QUERY_LIMIT:
+        if not history or len(history) < self.OI_QUERY_LIMIT:
             raise ValueError("恢复OI阈值所需数据不足")
-        latest = float(current[-1]["sumOpenInterest"])
         values = [float(row["sumOpenInterest"]) for row in history]
-        if any(not math.isfinite(value) or value <= 0 for value in [latest, *values]):
+        if any(not math.isfinite(value) or value <= 0 for value in values):
             raise ValueError("恢复OI阈值的数据无效")
         sample = values[: -self.LONG_OI_CHEB_EXCLUDE_RECENT_COUNT]
         return latest, self._oi_stop_threshold(
@@ -3860,9 +3863,8 @@ class AUTOBN(MarketStrategy):
             side = PositionSide(row["positionSide"])
             entry = float(row["entryPrice"])
             atr = self.calculate_atr(bars)
-            target, stop = self.calc_stop_profit_loss(
-                bars.midprice, side == PositionSide.LONG, atr
-            )
+            direction = 1 if side == PositionSide.LONG else -1
+            target, stop = self.calc_stop_profit_loss(bars.midprice, direction, atr, -direction)
             if not all(math.isfinite(x) and x > 0 for x in (entry, atr, target, stop)):
                 raise ValueError("恢复仓位的均价/ATR轨道无效")
             latest, threshold = (
@@ -3873,6 +3875,7 @@ class AUTOBN(MarketStrategy):
             held = Position(
                 take_profit=target,
                 stop_loss=stop,
+                stop_atr_sign=-direction,
                 position_side=side,
                 entry_price=entry,
                 name=symbol,
@@ -3953,23 +3956,17 @@ class AUTOBN(MarketStrategy):
         )
         return initial, True
 
-    def calc_stop_profit_loss(self, price, is_long=True, atr=0):
-        if atr <= 0:
-            return (0, 0)
-
-        take_profit_distance = atr * self.TAKE_PROFIT_ATR_FACTOR
-        stop_loss_distance = atr * self.STOP_LOSS_ATR_FACTOR
-        if is_long:
-            return (
-                price + take_profit_distance,
-                price - stop_loss_distance,
-            )
-        else:
-            # 做空：返回 (下界/止盈位, 上界/止损位)
-            return (
-                price - take_profit_distance,
-                price + stop_loss_distance,
-            )
+    @staticmethod
+    def _tightened_stop(held, price, rail, *, protect):
+        is_long = held.position_side == PositionSide.LONG
+        tighten = max if is_long else min
+        stop = held.stop_loss
+        if rail is not None:
+            stop = tighten(stop, rail) if stop > 0 else rail
+        if protect and (price > held.entry_price if is_long else price < held.entry_price):
+            midpoint = (held.entry_price + price) / 2
+            stop = tighten(stop, midpoint) if stop > 0 else midpoint
+        return stop
 
     def _first_take_profit_target(self, entry_price, take_profit_gap, atr_value):
         atr_trigger = max(
@@ -4006,8 +4003,6 @@ class AUTOA(MarketStrategy):
     DAILY_MINUTE = 6
     OBSERVATION_TIMEOUT_SECONDS = 30 * 86400
     ATR_PERIOD = 5
-    TAKE_PROFIT_ATR_FACTOR = 3.0
-    STOP_LOSS_ATR_FACTOR = 1.0
     ATR_TRIGGER_CAP_RATIO = 0.05
     ATR_HL2_CAP_RATIO = 0.1
     MIN_ATR_TRIGGER = 1e-8
@@ -4142,15 +4137,15 @@ class AUTOA(MarketStrategy):
         sample = bars.volumes[
             self.VOLUME_CHEB_SAMPLE_START_OFFSET : self.VOLUME_CHEB_SAMPLE_END_OFFSET
         ]
-        target = bars.midprice + atr * self.TAKE_PROFIT_ATR_FACTOR
-        stop = (
-            obs.price
-            if StrategyTag.N in obs.strategy
-            else bars.midprice - atr * self.STOP_LOSS_ATR_FACTOR
-        )
+        if StrategyTag.N in obs.strategy:
+            target = bars.midprice + atr * self.TAKE_PROFIT_ATR_FACTOR
+            stop, sign = obs.price, None
+        else:
+            target, stop, sign = self.initial_rails(bars, 1, atr)
         held = Position(
             take_profit=target,
             stop_loss=stop,
+            stop_atr_sign=sign,
             position_side=PositionSide.LONG,
             entry_price=bars.price,
             name=obs.name,
@@ -4186,11 +4181,29 @@ class AUTOA(MarketStrategy):
         ):
             return Decision(patch)
         n = StrategyTag.N in held.strategy
+        atr = self.calculate_atr(bars)
+        if n or not math.isfinite(atr) or atr <= 0:
+            target = bars.midprice + atr * self.TAKE_PROFIT_ATR_FACTOR
+        else:
+            sign = held.stop_atr_sign or -1
+            target, rail = self.calc_stop_profit_loss(bars.midprice, 1, atr, sign)
+            if rail > held.stop_loss or held.stop_atr_sign is None:
+                held = held.model_copy(
+                    update={
+                        "stop_atr_sign": sign,
+                        "stop_loss": max(held.stop_loss, rail),
+                        "close_reason": "移动止损(轨道)"
+                        if rail > held.stop_loss
+                        else held.close_reason,
+                    }
+                )
+                patch = replace(patch, positions=((symbol, held),))
         reason = None
-        if bars.price >= held.take_profit:
-            reason = "止盈"
-        elif bars.price <= held.stop_loss:
+        hit_target = bars.price >= held.take_profit
+        if bars.price <= held.stop_loss and not (n and hit_target):
             reason = held.close_reason or "初始止损"
+        elif hit_target:
+            reason = "止盈"
         elif (
             not n
             and isinstance(held.guard, VolumeStop)
@@ -4207,7 +4220,6 @@ class AUTOA(MarketStrategy):
                     bars.price,
                 ),
             )
-        atr = self.calculate_atr(bars)
         gap = held.take_profit - held.entry_price
         trigger = max(
             min(atr, held.entry_price * self.ATR_TRIGGER_CAP_RATIO),
@@ -4231,22 +4243,13 @@ class AUTOA(MarketStrategy):
             return Decision(
                 patch, TradeIntent(ActionKind.ADD, symbol, held, bars.price, atr)
             )
-        target = min(
-            held.take_profit - gap * self.TAKE_PROFIT_DECAY,
-            bars.midprice + atr * self.TAKE_PROFIT_ATR_FACTOR,
-        )
+        target = min(held.take_profit - gap * self.TAKE_PROFIT_DECAY, target)
         if held.dca_count:
             target = min(
                 target, held.entry_price + atr * self.DCA_TP_ATR_RATIO**held.dca_count
             )
-        updates = {"take_profit": max(target, held.entry_price)}
-        if not n:
-            stop = max(held.stop_loss, bars.midprice - atr * self.STOP_LOSS_ATR_FACTOR)
-            if stop != held.stop_loss:
-                updates.update(stop_loss=stop, close_reason="移动止损(轨道)")
-        return Decision(
-            replace(patch, positions=((symbol, held.model_copy(update=updates)),))
-        )
+        held = held.model_copy(update={"take_profit": max(target, held.entry_price)})
+        return Decision(replace(patch, positions=((symbol, held),)))
 
     async def refresh_universe(self, now, state):
         pool, context = await self.data.limit_up_pool(now)
