@@ -3,6 +3,7 @@ import datetime
 import tempfile
 import unittest
 from dataclasses import replace
+from decimal import Decimal
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -75,6 +76,44 @@ class ExecutionTests(unittest.IsolatedAsyncioTestCase):
 
     async def scan(self):
         return await self.engine.process_instrument(SYMBOL, self.context)
+
+    async def test_open_and_add_require_mark_strictly_inside_rails(self):
+        self.data.precision = Mock(return_value=Decimal("0.001"))
+        self.gateway.account = AsyncMock(
+            return_value={"available": 1000, "equity": 1000, "maintenance": 0}
+        )
+        mark = self.gateway.market_client.rest_api.mark_price
+        leverage = self.api.change_um_initial_leverage
+        leverage.return_value = {"leverage": 5}
+        for side, stop, target in (
+            (t.PositionSide.LONG, 90, 110),
+            (t.PositionSide.SHORT, 110, 90),
+        ):
+            held = self.held.model_copy(
+                update={"position_side": side, "stop_loss": stop, "take_profit": target}
+            )
+            for kind in (t.ActionKind.OPEN, t.ActionKind.ADD):
+                self.gateway.positions = AsyncMock(
+                    return_value=[]
+                    if kind == t.ActionKind.OPEN
+                    else [{"symbol": SYMBOL, "positionSide": side.value}]
+                )
+                intent = t.TradeIntent(kind, SYMBOL, held, 100)
+                for price in (89.99, 90, 110, 110.01, "NaN", "Infinity"):
+                    with self.subTest(side=side, kind=kind, price=price):
+                        mark.return_value = {"markPrice": price}
+                        leverage.reset_mock()
+                        self.assertIsNone(await self.executor.prepare(intent))
+                        leverage.assert_not_called()
+                mark.return_value = {"markPrice": "100"}
+                order = await self.executor.prepare(intent)
+                self.assertEqual((order.quantity, order.price), (1, 100))
+                leverage.assert_called_once()
+                for field in ("stop_loss", "take_profit"):
+                    invalid = held.model_copy(update={field: float("inf")})
+                    self.assertIsNone(
+                        await self.executor.prepare(replace(intent, position=invalid))
+                    )
 
     async def test_missing_twice_no_orders_no_position_resolves_across_restart(self):
         self.state.remember_order(self.order, durable=True)

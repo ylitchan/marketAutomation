@@ -2454,8 +2454,8 @@ class BinanceExecutor(TradeExecutor):
             precision = self.market_data.precision(intent.symbol)
             if (
                 precision is None
-                or position.stop_loss <= 0
-                or position.take_profit <= 0
+                or not 0 < position.stop_loss < math.inf
+                or not 0 < position.take_profit < math.inf
             ):
                 return None
             rows = await self.gateway.positions()
@@ -2483,12 +2483,15 @@ class BinanceExecutor(TradeExecutor):
             )
             if account["available"] <= 0 or not mark:
                 return None
-            price = float(mark["markPrice"])
-            sl_gap, tp_gap = (
-                abs(price - position.stop_loss),
-                abs(position.take_profit - price),
-            )
-            if sl_gap <= 0 or tp_gap <= 0:
+            raw_price = mark["markPrice"]
+            if isinstance(raw_price, bool):
+                return None
+            price = float(raw_price)
+            direction = 1 if position.position_side == PositionSide.LONG else -1
+            sl_gap = direction * (price - position.stop_loss)
+            tp_gap = direction * (position.take_profit - price)
+            if not (sl_gap > 0 and tp_gap > 0):
+                self.logger.warning(f"{intent.symbol}标记价不在止损与止盈之间，取消本次开仓或加仓")
                 return None
             amount_raw = (
                 account["equity"] * self.RISK_PER_TRADE / sl_gap
