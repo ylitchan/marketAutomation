@@ -46,7 +46,6 @@ class ExecutionTests(unittest.IsolatedAsyncioTestCase):
             self.notifications,
             Mock(),
             Mock(),
-            Mock(),
         )
         self.held = t.Position(
             take_profit=110,
@@ -96,9 +95,16 @@ class ExecutionTests(unittest.IsolatedAsyncioTestCase):
                 self.gateway.positions = AsyncMock(
                     return_value=[]
                     if kind == t.ActionKind.OPEN
-                    else [{"symbol": SYMBOL, "positionSide": side.value}]
+                    else [
+                        {
+                            "symbol": SYMBOL,
+                            "positionSide": side.value,
+                            "entryPrice": "100",
+                        }
+                    ]
                 )
-                intent = t.TradeIntent(kind, SYMBOL, held, 100)
+                price = 98 if side == t.PositionSide.LONG else 102
+                intent = t.TradeIntent(kind, SYMBOL, held, price, 1)
                 for price in (89.99, 90, 110, 110.01, "NaN", "Infinity"):
                     with self.subTest(side=side, kind=kind, price=price):
                         mark.return_value = {"markPrice": price}
@@ -124,15 +130,21 @@ class ExecutionTests(unittest.IsolatedAsyncioTestCase):
         self.state.remember_order(order, durable=True)
         self.state.save()
         restored = self.reload()
-        self.assertEqual(restored.pending_order(SYMBOL).intent.position.stop_atr_sign, 1)
+        self.assertEqual(
+            restored.pending_order(SYMBOL).intent.position.stop_atr_sign, 1
+        )
         self.assertEqual(restored.snapshot().positions[SYMBOL].stop_atr_sign, 1)
         for status in (t.ExecutionStatus.UNKNOWN, t.ExecutionStatus.FAILED):
-            await self.engine._finish_execution(order, t.ExecutionResult(status), self.context)
+            await self.engine._finish_execution(
+                order, t.ExecutionResult(status), self.context
+            )
             self.assertEqual(self.state.snapshot().positions[SYMBOL], held)
         self.held = held
         await self.close(0.7, 1, "first")
         after = self.reload().snapshot().positions[SYMBOL]
-        self.assertEqual((after.stop_loss, after.stop_atr_sign, after.tp_count), (105, 1, 1))
+        self.assertEqual(
+            (after.stop_loss, after.stop_atr_sign, after.tp_count), (105, 1, 1)
+        )
 
     async def test_missing_twice_no_orders_no_position_resolves_across_restart(self):
         self.state.remember_order(self.order, durable=True)
@@ -148,8 +160,308 @@ class ExecutionTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(state.pending_order(SYMBOL))
             self.assertNotIn(SYMBOL, state.snapshot().positions)
         self.notifications.send.assert_not_awaited()
-        self.engine.records.enqueue_close.assert_not_called()
+        self.assertFalse(self.state.history.unwritten)
         self.api.new_um_order.assert_not_called()
+
+    async def test_unreliable_position_rows_are_not_zero_exposure(self):
+        for amount, symbol, side in (
+            (None, SYMBOL, "LONG"),
+            (False, SYMBOL, "LONG"),
+            ("", SYMBOL, "LONG"),
+            ("nan", SYMBOL, "LONG"),
+            ("-Infinity", SYMBOL, "LONG"),
+            ("1", "OTHER", "LONG"),
+            ("2", SYMBOL, "INVALID"),
+        ):
+            with self.subTest(amount=amount, symbol=symbol, side=side):
+                self.api.query_um_position_information.return_value = [
+                    {"symbol": symbol, "positionSide": side, "positionAmt": amount}
+                ]
+                self.assertIsNone(await self.gateway.position_amount(SYMBOL, "LONG"))
+        self.api.query_um_position_information.return_value = [
+            {"symbol": SYMBOL, "positionSide": "LONG", "positionAmt": "0"}
+        ]
+        self.assertEqual(await self.gateway.position_amount(SYMBOL, "LONG"), (0, 0))
+
+    async def test_invalid_cost_keeps_valid_exposure_and_existing_entry(self):
+        for entry in (True, "Infinity", "NaN", "invalid", None, "-4"):
+            with self.subTest(entry=entry):
+                row = {
+                    "symbol": SYMBOL,
+                    "positionSide": "LONG",
+                    "positionAmt": "2",
+                    "entryPrice": entry,
+                }
+                self.api.query_um_position_information.return_value = [row]
+                self.assertEqual(
+                    await self.gateway.position_amount(SYMBOL, "LONG"), (2, 0)
+                )
+                self.state.apply(
+                    self.engine.strategy._positions_patch(
+                        t.AccountPositions((row,)), self.state.snapshot(), NOW
+                    )
+                )
+                self.assertEqual(self.state.snapshot().positions[SYMBOL], self.held)
+
+    async def test_invalid_executed_amount_does_not_decide_expired_fill(self):
+        for qty in (True, "-1", "NaN", "Infinity", "bad", None, ""):
+            with self.subTest(qty=qty):
+                result = self.executor._response_result(
+                    self.order, {"status": "EXPIRED", "executedQty": qty}
+                )
+                self.assertEqual(result.status, t.ExecutionStatus.UNKNOWN)
+        for qty, status in (
+            ("0", t.ExecutionStatus.FAILED),
+            ("0.3", t.ExecutionStatus.FILLED),
+        ):
+            with self.subTest(qty=qty):
+                result = self.executor._response_result(
+                    self.order, {"status": "CANCELED", "executedQty": qty}
+                )
+                self.assertEqual(result.status, status)
+
+    async def test_invalid_optional_quantity_preserves_filled_status_and_strategy_amount(
+        self,
+    ):
+        order = replace(self.order, quantity=2)
+        for qty in (True, "-1", "NaN", "Infinity", "bad", None, "0"):
+            with self.subTest(qty=qty):
+                result = self.executor._response_result(
+                    order, {"status": "FILLED", "executedQty": qty}
+                )
+                self.assertTrue(result.filled)
+                self.assertIsNone(result.executed_quantity)
+                self.assertEqual(result.quantity, order.quantity)
+
+    async def test_unrelated_bad_account_row_does_not_block_known_recovery(self):
+        other = {
+            "symbol": "OTHER",
+            "positionSide": "SHORT",
+            "positionAmt": "-1",
+            "entryPrice": "105",
+        }
+        bad = {"symbol": SYMBOL, "positionSide": "LONG", "positionAmt": ""}
+        self.api.query_um_position_information.return_value = [bad, other]
+        self.gateway.market_client.rest_api.exchange_information.return_value = {
+            "symbols": []
+        }
+        strategy = self.engine.strategy
+        _, changes = await strategy.prepare_cycle(NOW, self.state.snapshot())
+        self.state.apply(changes)
+        self.assertIn("OTHER", self.data.recovery_symbols())
+        self.assertIn(SYMBOL, self.state.snapshot().positions)
+        with self.assertRaises((ValueError, ArithmeticError)):
+            await self.gateway.positions()
+        self.api.query_um_position_information.return_value = [other]
+        _, changes = await strategy.prepare_cycle(
+            NOW + datetime.timedelta(minutes=1), self.state.snapshot()
+        )
+        self.state.apply(changes)
+        self.assertNotIn(SYMBOL, self.state.snapshot().positions)
+        self.assertIn("OTHER", self.data.recovery_symbols())
+        self.assertEqual(
+            self.gateway.market_client.rest_api.exchange_information.call_count, 1
+        )
+
+    async def test_failed_bootstrap_account_retries_only_positions_then_stops(self):
+        row = {
+            "symbol": "OTHER",
+            "positionSide": "SHORT",
+            "positionAmt": "-2",
+            "entryPrice": "102",
+        }
+        self.api.query_um_position_information.side_effect = [TimeoutError(), [row]]
+        info = self.gateway.market_client.rest_api.exchange_information
+        info.return_value = {
+            "symbols": [
+                {
+                    "symbol": "OTHER",
+                    "quoteAsset": "USDT",
+                    "status": "TRADING",
+                    "quotePrecision": 3,
+                    "quantityPrecision": 2,
+                }
+            ]
+        }
+        for minute in range(3):
+            _, update = await self.engine.strategy.prepare_cycle(
+                NOW + datetime.timedelta(minutes=minute), self.state.snapshot()
+            )
+            self.state.apply(update)
+            if minute == 0:
+                self.assertIn(SYMBOL, self.state.snapshot().positions)
+        self.assertEqual(self.api.query_um_position_information.call_count, 2)
+        self.assertNotIn(SYMBOL, self.state.snapshot().positions)
+        self.assertIn("OTHER", self.data.recovery_symbols())
+        info.assert_called_once()
+
+    async def test_add_checks_latest_cost_before_any_other_order_action(self):
+        self.data.precision = Mock(return_value=Decimal("0.001"))
+        self.gateway.account = AsyncMock(
+            return_value={"available": 1000, "equity": 1000, "maintenance": 1}
+        )
+        self.gateway.submit = AsyncMock(return_value={"status": "REJECTED"})
+        mark = self.gateway.market_client.rest_api.mark_price
+        leverage = self.api.change_um_initial_leverage
+        leverage.return_value = {"leverage": 5}
+        for side, entry, price, stop, target, step in (
+            (t.PositionSide.SHORT, 105, 110.5, 125, 75, 1),
+            (t.PositionSide.LONG, 95, 89.5, 75, 125, -1),
+        ):
+            held = self.held.model_copy(
+                update={"position_side": side, "stop_loss": stop, "take_profit": target}
+            )
+            self.state.apply(t.StatePatch(positions=((SYMBOL, held),)))
+            intent = t.TradeIntent(t.ActionKind.ADD, SYMBOL, held, price, 10)
+            row = {
+                "symbol": SYMBOL,
+                "positionSide": side.value,
+                "positionAmt": str(-step),
+            }
+            mark.return_value = {"markPrice": price}
+            boundary = entry + step * intent.atr
+            for cost, trigger in (
+                (entry, price),
+                (entry, boundary),
+                (None, price),
+                (0, price),
+                (True, price),
+                ("NaN", price),
+                ("Infinity", price),
+            ):
+                with self.subTest(side=side, cost=cost, trigger=trigger):
+                    self.api.query_um_position_information.return_value = [
+                        row | {"entryPrice": cost}
+                    ]
+                    self.gateway.account.reset_mock()
+                    mark.reset_mock()
+                    leverage.reset_mock()
+                    self.assertFalse(
+                        await self.engine.execute_action(
+                            replace(intent, price=trigger), self.context
+                        )
+                    )
+                    self.gateway.account.assert_not_awaited()
+                    mark.assert_not_called()
+                    leverage.assert_not_called()
+                    self.gateway.submit.assert_not_awaited()
+                    self.assertFalse(self.state.pending_symbols())
+                    self.assertFalse(Path(self.state.order_journal_file).exists())
+            self.api.query_um_position_information.return_value = [
+                row | {"entryPrice": str(entry)}
+            ]
+            self.api.query_um_position_information.reset_mock()
+            leverage.reset_mock()
+            order = await self.executor.prepare(
+                replace(intent, price=boundary + step * 0.01)
+            )
+            self.assertIsNotNone(order)
+            self.api.query_um_position_information.assert_called_once()
+            leverage.assert_called_once()
+
+    async def test_add_requires_valid_atr_and_price_before_funding_or_leverage(self):
+        self.data.precision = Mock(return_value=Decimal("0.01"))
+        self.gateway.positions = AsyncMock(
+            return_value=[
+                {"symbol": SYMBOL, "positionSide": "LONG", "entryPrice": "100"}
+            ]
+        )
+        self.gateway.account = AsyncMock(
+            return_value={"available": 1000, "equity": 1000, "maintenance": 0}
+        )
+        self.gateway.market_client.rest_api.mark_price.return_value = {
+            "markPrice": "95"
+        }
+        self.api.change_um_initial_leverage.return_value = {"leverage": 5}
+        for price, atr in (
+            (95, 0),
+            (95, -1),
+            (95, True),
+            (0, 1),
+            (False, 1),
+            (95, float("nan")),
+        ):
+            with self.subTest(price=price, atr=atr):
+                self.gateway.account.reset_mock()
+                self.api.change_um_initial_leverage.reset_mock()
+                intent = t.TradeIntent(t.ActionKind.ADD, SYMBOL, self.held, price, atr)
+                self.assertIsNone(await self.executor.prepare(intent))
+                self.gateway.account.assert_not_awaited()
+                self.api.change_um_initial_leverage.assert_not_called()
+
+    async def test_add_rechecks_opposite_direction_before_changing_leverage(self):
+        row = {
+            "symbol": SYMBOL,
+            "positionSide": "LONG",
+            "positionAmt": "2",
+            "entryPrice": "100",
+        }
+        self.api.query_um_position_information.return_value = [
+            row,
+            row | {"positionSide": "SHORT", "positionAmt": "-1"},
+        ]
+        self.data.precision = Mock(return_value=Decimal("0.001"))
+        self.gateway.account = AsyncMock(
+            return_value={"available": 1000, "equity": 1000, "maintenance": 1}
+        )
+        self.gateway.market_client.rest_api.mark_price.return_value = {
+            "markPrice": "100"
+        }
+        self.api.change_um_initial_leverage.return_value = {"leverage": 5}
+        self.assertIsNone(
+            await self.executor.prepare(
+                t.TradeIntent(t.ActionKind.ADD, SYMBOL, self.held, 100, 1)
+            )
+        )
+        self.api.change_um_initial_leverage.assert_not_called()
+        self.gateway.account.assert_not_awaited()
+        self.assertIn(SYMBOL, self.data.recovery_symbols())
+        exit_order = await self.executor.prepare(
+            t.TradeIntent(t.ActionKind.CLOSE, SYMBOL, self.held, 90)
+        )
+        self.assertEqual(exit_order.quantity, 2)
+
+    async def test_mismatched_order_reply_neither_settles_nor_removes_pending(self):
+        self.state.remember_order(self.order, durable=True)
+        self.api.query_um_order.side_effect = None
+        for key, value in [
+            ("clientOrderId", "at-other"),
+            ("symbol", "OTHER"),
+            ("positionSide", "SHORT"),
+            ("side", "SELL"),
+        ]:
+            with self.subTest(field=key):
+                self.api.query_um_order.return_value = {
+                    "status": "FILLED",
+                    "executedQty": "1",
+                    key: value,
+                }
+                self.assertEqual(await self.scan(), t.ScanOutcome.PENDING)
+                self.assertEqual(self.state.pending_order(SYMBOL), self.order)
+                self.assertEqual(self.state.snapshot().positions[SYMBOL], self.held)
+                self.assertFalse(self.state.history.unwritten)
+        self.api.new_um_order.assert_not_called()
+        self.api.query_um_position_information.assert_not_called()
+
+    async def test_unidentifiable_row_cannot_clear_arbitrary_local_positions(self):
+        other = {
+            "symbol": "OTHER",
+            "positionSide": "LONG",
+            "positionAmt": "2",
+            "entryPrice": "100",
+        }
+        self.api.query_um_position_information.return_value = [
+            other,
+            {"positionAmt": None},
+        ]
+        snapshot = await self.gateway.position_snapshot()
+        self.state.apply(
+            self.engine.strategy._positions_patch(snapshot, self.state.snapshot(), NOW)
+        )
+        self.assertIn("OTHER", self.data.recovery_symbols())
+        self.assertIn(SYMBOL, self.state.snapshot().positions)
+        with self.assertRaises(ValueError):
+            await self.gateway.positions()
 
     async def test_uncertain_evidence_keeps_pending(self):
         for orders, positions in (

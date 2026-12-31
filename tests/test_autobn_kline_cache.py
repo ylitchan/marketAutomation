@@ -25,13 +25,13 @@ class BinanceKlineCacheTests(unittest.IsolatedAsyncioTestCase):
             self.history(tomorrow, 29),
         ]
         with patch.object(
-            self.data, "_latest_bar", return_value=self.bar(self.today)
+            self.data, "_latest_bar", return_value=(self.today, self.bar(self.today))
         ) as latest:
             for _ in range(2):
                 with self.assertRaisesRegex(trading.InsufficientKlineHistory, "仅28根"):
                     await self.data.fetch_bars("TESTUSDT", None)
                 self.gateway.call.assert_awaited_once()
-            latest.return_value = self.bar(tomorrow)
+            latest.return_value = (tomorrow, self.bar(tomorrow))
             for _ in range(2):
                 self.assertEqual(len(await self.data.fetch_bars("TESTUSDT", None)), 30)
             self.assertEqual(self.gateway.call.await_count, 2)
@@ -50,7 +50,7 @@ class BinanceKlineCacheTests(unittest.IsolatedAsyncioTestCase):
                 self.gateway.call.reset_mock()
                 self.gateway.call.side_effect = [bad, valid]
                 with patch.object(
-                    data, "_latest_bar", return_value=self.bar(self.today)
+                    data, "_latest_bar", return_value=(self.today, self.bar(self.today))
                 ):
                     self.assertFalse(await data.fetch_bars("TESTUSDT", None))
                     self.assertEqual(len(await data.fetch_bars("TESTUSDT", None)), 30)

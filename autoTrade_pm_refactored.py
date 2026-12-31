@@ -9,18 +9,18 @@ import os
 import re
 import random
 import signal
-import sys
 import tempfile
 import threading
 import time
 from collections import Counter
+from contextlib import ExitStack
 from contextvars import ContextVar
 from functools import wraps
 from logging.handlers import RotatingFileHandler
 from urllib.parse import parse_qs, urlsplit
 from dataclasses import dataclass, field, replace
 from abc import ABC, abstractmethod
-from decimal import ROUND_DOWN, Decimal
+from decimal import ROUND_DOWN, Decimal, InvalidOperation
 from enum import Enum
 from typing import Literal, Mapping
 from types import MappingProxyType
@@ -57,10 +57,26 @@ from binance_sdk_derivatives_trading_portfolio_margin.rest_api.models import (
 from binance_sdk_derivatives_trading_usds_futures.derivatives_trading_usds_futures import (
     DerivativesTradingUsdsFutures,
 )
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import (
+    AwareDatetime,
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationError,
+    field_validator,
+)
 from dotenv import load_dotenv
 from requests.adapters import HTTPAdapter
 
+from history_maintenance import HistoryMaintenance
+from trade_history import (
+    TradeHistory,
+    history_text,
+    positive_integer,
+    positive_number,
+    strategy_version,
+    validated_trade,
+)
 from pushplus_notifications import (
     DailyPosition,
     TradeNotification,
@@ -71,6 +87,8 @@ from pushplus_notifications import (
 
 
 MARKET_TIMEZONE = ZoneInfo("Asia/Shanghai")
+STRATEGY_VERSION = strategy_version(__file__)
+ASHARE_LOT_SIZE = 100
 
 
 def market_time(now=None):
@@ -117,6 +135,14 @@ class VolumeStop(BaseModel):
     volume: float
 
 
+class PendingCost(BaseModel):
+    """等账户确认成本后再更新目标或首次止盈保护。后续止盈取代加仓目标。"""
+
+    model_config = ConfigDict(frozen=True, allow_inf_nan=False)
+    add_atr: float | None = Field(default=None, ge=0)
+    first_profit_price: float | None = Field(default=None, gt=0)
+
+
 class Position(BaseModel):
     model_config = ConfigDict(frozen=True)
     take_profit: float
@@ -126,7 +152,9 @@ class Position(BaseModel):
     name: str
     date: int
     strategy: tuple[StrategyTag, ...]
+    position_id: str = Field(default_factory=lambda: uuid4().hex, min_length=1)
     tp_count: int = 0
+    pending_cost: PendingCost | None = Field(default=None, exclude_if=lambda v: v is None)
     stop_atr_sign: Literal[-1, 1] | None = Field(default=None, exclude_if=lambda v: v is None)
     guard: OIStop | VolumeStop | None = None
     close_reason: str = ""
@@ -148,6 +176,19 @@ class Position(BaseModel):
     @property
     def dca_count(self):
         return self.strategy.count(StrategyTag.DCA)
+
+    def awaiting_cost(self):
+        if self.pending_cost is not None:
+            return self
+        return self.model_copy(update={"pending_cost": PendingCost()})
+
+
+class PendingHolding(BaseModel):
+    """成交后的策略快照不是敞口证明。仅在核实同向余仓后接管原仓保护。"""
+
+    model_config = ConfigDict(frozen=True)
+    action: Literal["ADD", "CLOSE"]
+    position: Position
 
 
 class Observation(BaseModel):
@@ -178,6 +219,7 @@ class MarketBars:
     lows: tuple[float, ...] = ()
     closes: tuple[float, ...] = ()
     volumes: tuple[float, ...] = ()
+    quote_ms: int | None = None
 
     def __post_init__(self):
         if (
@@ -202,11 +244,13 @@ class MarketBars:
         return len(self.closes)
 
     @classmethod
-    def from_binance(cls, rows):
-        return cls(*(tuple(float(r[i]) for r in rows) for i in range(6)))
+    def from_binance(cls, rows, *, quote_ms=None):
+        return cls(
+            *(tuple(float(r[i]) for r in rows) for i in range(6)), quote_ms=quote_ms
+        )
 
     @classmethod
-    def from_frame(cls, data):
+    def from_frame(cls, data, *, quote_ms=None):
         if data.empty:
             return cls()
         times = tuple(data["date"]) if "date" in data else tuple(range(len(data)))
@@ -216,6 +260,7 @@ class MarketBars:
                 tuple(float(v) for v in data[c])
                 for c in ("open", "high", "low", "close", "volume")
             ),
+            quote_ms=quote_ms,
         )
 
     @property
@@ -231,12 +276,42 @@ class MarketBars:
 class StateSnapshot:
     positions: Mapping[str, Position]
     observations: Mapping[str, Observation]
+    recovery_ids: Mapping[tuple[str, PositionSide], str] = field(default_factory=dict)
+    pending_sides: Mapping[str, PositionSide] = field(default_factory=dict)
+    pending_holdings: Mapping[str, PendingHolding] = field(default_factory=dict)
+
+
+class VerifiedHolding(BaseModel):
+    model_config = ConfigDict(frozen=True, allow_inf_nan=False)
+    entry_price: float | None = Field(strict=True, gt=0)
+    quantity: float | None = Field(strict=True, gt=0)
+
+    def size_changed(self, quantity):
+        return (
+            self.quantity is not None
+            and quantity is not None
+            and quantity > 0
+            and self.quantity != quantity
+        )
+
+    @classmethod
+    def from_row(cls, row):
+        try:
+            quantity = abs(float(row["positionAmt"]))
+        except KeyError, ValueError, TypeError, OverflowError:
+            quantity = None
+        return cls(
+            entry_price=positive_number(row.get("entryPrice")),
+            quantity=positive_number(quantity),
+        )
 
 
 @dataclass(frozen=True)
 class StatePatch:
     positions: tuple[tuple[str, Position | None], ...] = ()
     observations: tuple[tuple[str, Observation | None], ...] = ()
+    confirmed_flat: tuple[str, ...] = ()
+    verified_held: tuple[tuple[str, VerifiedHolding], ...] = ()
 
 
 class TradingState:
@@ -245,11 +320,15 @@ class TradingState:
     def __init__(self, market, filename):
         self.market = market
         self.filename = os.path.abspath(os.fspath(filename))
+        self.history = TradeHistory(market, self.filename)
         self._loaded = False
         self._positions = {}
         self._observations = {}
         self._extras = {}
         self._pending = {}
+        self._pending_holdings: dict[str, PendingHolding] = {}
+        self._recovery_ids = {}
+        self._unsaved_symbols = set()
         self.order_journal_file = self.filename + ".orders.jsonl"
         self._order_sequence = 0
         self._journal_valid_bytes = 0
@@ -258,6 +337,20 @@ class TradingState:
         return StateSnapshot(
             MappingProxyType(self._positions.copy()),
             MappingProxyType(self._observations.copy()),
+            MappingProxyType(self._recovery_ids.copy()),
+            MappingProxyType(
+                {
+                    symbol: order.intent.position.position_side
+                    for symbol, order in self._pending.items()
+                    if not order.position_ended
+                    and (
+                        symbol not in self._positions
+                        or self._positions[symbol].position_id
+                        == order.intent.position.position_id
+                    )
+                }
+            ),
+            MappingProxyType(self._pending_holdings.copy()),
         )
 
     def apply(self, patch: StatePatch):
@@ -271,15 +364,152 @@ class TradingState:
                 for _, value in updates
             ):
                 raise TypeError("状态变更类型错误")
-        for target, updates in (
-            (self._positions, patch.positions),
-            (self._observations, patch.observations),
-        ):
-            for symbol, value in updates:
-                if value is None:
-                    target.pop(symbol, None)
-                else:
-                    target[symbol] = value
+        verified = patch.confirmed_flat + tuple(k for k, _ in patch.verified_held)
+        if verified:
+            try:
+                self._append_order_event(
+                    {
+                        "type": "account",
+                        "symbols": patch.confirmed_flat,
+                        "verified_held": {
+                            k: v.model_dump() for k, v in patch.verified_held
+                        },
+                        "positions": {
+                            symbol: self._encode_position(position)
+                            if position
+                            else None
+                            for symbol, position in patch.positions
+                        },
+                        "observations": {
+                            symbol: obs.model_dump(mode="json") if obs else None
+                            for symbol, obs in patch.observations
+                        },
+                    }
+                )
+            except OSError:
+                self._unsaved_symbols.update(verified)
+                logging.getLogger(self.market).exception("核仓事件写入失败，改存快照")
+        self._apply_patch(patch)
+        if verified:
+            self.retry_snapshot()
+
+    def _apply_patch(self, patch):
+        for symbol, held in patch.positions:
+            if held is None:
+                self._positions.pop(symbol, None)
+                continue
+            if (
+                self._recovery_ids
+                and self._recovery_ids.get((symbol, held.position_side))
+                != held.position_id
+            ):
+                self._forget_recovery(symbol)
+            waiting = self._pending_holdings.get(symbol)
+            if waiting is not None and waiting.position.position_id != held.position_id:
+                self._pending_holdings.pop(symbol)
+            self._positions[symbol] = held
+        for symbol, obs in patch.observations:
+            if obs is None:
+                self._observations.pop(symbol, None)
+            else:
+                self._observations[symbol] = obs
+        for symbol, evidence in patch.verified_held:
+            order = self._pending.get(symbol)
+            if (
+                order
+                and not order.position_ended
+                and (
+                    order.receipt
+                    or order.confirmed_trade
+                    or order.intent.kind == ActionKind.OPEN
+                )
+            ):
+                previous = order.verified_holding
+                if previous is not None and evidence.entry_price is None:
+                    if evidence.quantity == previous.quantity:
+                        evidence = previous
+                    elif previous.size_changed(evidence.quantity):
+                        held = self._positions.get(symbol)
+                        if (
+                            held is not None
+                            and held.position_id == order.intent.position.position_id
+                        ):
+                            self._positions[symbol] = held.awaiting_cost()
+                self._pending[symbol] = replace(order, verified_holding=evidence)
+            self._pending_holdings.pop(symbol, None)
+        for symbol in patch.confirmed_flat:
+            self._clear_position(symbol)
+
+    def retry_snapshot(self):
+        if self._unsaved_symbols:
+            try:
+                self.save()
+            except OSError:
+                logging.getLogger(self.market).exception(
+                    "交易状态未保存，暂停相关标的开仓和加仓，下轮重试"
+                )
+
+    def pending_holding(self, symbol):
+        return self._pending_holdings.get(symbol)
+
+    def can_increase(self, symbol):
+        held = self._positions.get(symbol)
+        return (
+            symbol not in self._unsaved_symbols
+            and symbol not in self._pending_holdings
+            and (held is None or held.pending_cost is None)
+        )
+
+    def _clear_position(self, symbol):
+        self._positions.pop(symbol, None)
+        self._pending_holdings.pop(symbol, None)
+        self._forget_recovery(symbol)
+        self.history.forget_position(symbol)
+        pending = self._pending.get(symbol)
+        if pending is not None and not pending.position_ended:
+            self._pending[symbol] = replace(pending, position_ended=True)
+
+    def remember_recovery(self, symbol, position: Position):
+        side, position_id = position.position_side, position.position_id
+        if self._recovery_ids.get((symbol, side)) == position_id:
+            return
+        self._forget_recovery(symbol)
+        self._recovery_ids[symbol, side] = position_id
+        try:
+            self._append_order_event(
+                {
+                    "type": "recovered",
+                    "symbol": symbol,
+                    "side": side,
+                    "position_id": position_id,
+                }
+            )
+        except Exception:
+            logging.getLogger(self.market).exception("恢复仓号未落盘，继续持仓管理")
+
+    def _forget_recovery(self, symbol):
+        for side in PositionSide:
+            self._recovery_ids.pop((symbol, side), None)
+
+    def _restore_recovery(self, event):
+        try:
+            symbol = event["symbol"]
+            position_id = event["position_id"]
+            if position_id is None:
+                self._forget_recovery(symbol)
+                return
+            side = PositionSide(event["side"])
+            if not isinstance(position_id, str) or not position_id:
+                raise ValueError("恢复仓号无效")
+            current = self._positions.get(symbol)
+            if current is None or (current.position_side, current.position_id) == (
+                side,
+                position_id,
+            ):
+                self._forget_recovery(symbol)
+                self._recovery_ids[symbol, side] = position_id
+        except KeyError, TypeError, ValueError:
+            logging.getLogger(self.market).exception("跳过无效恢复仓号")
 
     def pending_order(self, symbol):
         return self._pending.get(symbol)
@@ -288,65 +518,300 @@ class TradingState:
         return tuple(self._pending)
 
     def remember_order(self, order, *, durable=False):
+        symbol = order.intent.symbol
         if durable:
+            obs = self._observations.get(symbol)
             self._append_order_event(
-                {"type": "pending", "order": self._encode_order(order)}
+                {
+                    "type": "pending",
+                    "order": self._encode_order(order),
+                    "observation": obs.model_dump(mode="json") if obs else None,
+                }
             )
-        self._pending[order.intent.symbol] = order
+        self._pending[symbol] = order
 
-    def resolve_order(self, symbol, *, durable=False, clear_position=False):
+    def _restore_submit_state(self, order, event):
+        intent = order.intent
+        active = self._positions.get(intent.symbol)
+        if active is not None:
+            if active.position_id != intent.position.position_id:
+                return
+            # 发单时的轨道和 OI 保护可能比上一次正式快照更新，订单本身不能证明有仓。
+            self._positions[intent.symbol] = intent.position.model_copy(
+                update={"close_reason": active.close_reason}
+            )
+        if "observation" in event:
+            obs = event["observation"]
+            if obs is None:
+                self._observations.pop(intent.symbol, None)
+            else:
+                self._observations[intent.symbol] = Observation.model_validate(obs)
+
+    def _order_state(self, symbol, position, observation):
+        waiting = self._pending_holdings.get(symbol)
+        return {
+            "symbol": symbol,
+            **({"pending_holding": waiting.model_dump(mode="json")} if waiting else {}),
+            "position": self._encode_position(position) if position else None,
+            "observation": observation.model_dump(mode="json") if observation else None,
+        }
+
+    def _restore_order_state(self, event):
+        symbol = event["symbol"]
+        raw = event["position"]
+        position = self.decode_position(symbol, raw) if raw is not None else None
+        raw_obs = event["observation"]
+        observation = (
+            Observation.model_validate(raw_obs) if raw_obs is not None else None
+        )
+        if self.market == "AUTOA" and event["type"] == "resolved":
+            self._check_simulation(
+                event.get("trade"),
+                symbol,
+                position,
+                observation,
+                event["clear_position"],
+            )
+        self._apply_patch(
+            StatePatch(
+                positions=((symbol, position),), observations=((symbol, observation),)
+            )
+        )
+        if event.get("clear_position") is True:
+            self._clear_position(symbol)
+        elif "pending_holding" in event:
+            self._pending_holdings[symbol] = PendingHolding.model_validate(
+                event["pending_holding"]
+            )
+        else:
+            self._pending_holdings.pop(symbol, None)
+
+    def _write_resolution(self, symbol, position, observation, clear_position, trade):
+        self._append_order_event(
+            {
+                "type": "resolved",
+                **self._order_state(symbol, position, observation),
+                "clear_position": clear_position,
+                **({"trade": trade} if trade is not None else {}),
+            }
+        )
+
+    def record_receipt(self, order, result, confirmed_time):
+        try:
+            receipt = FillReceipt(
+                client_order_id=order.client_order_id,
+                symbol=order.intent.symbol,
+                position_id=order.intent.position.position_id,
+                action=order.intent.kind.value,
+                confirmed_time=confirmed_time,
+                executed_quantity=result.executed_quantity,
+                fill_price=result.fill_price,
+                exchange_order_id=result.exchange_order_id,
+                exchange_update_ms=result.exchange_update_ms,
+            )
+        except ValidationError:
+            logging.getLogger(self.market).exception(
+                "首次成交回报字段异常，继续核实余仓并保存结算"
+            )
+            return
+        symbol = order.intent.symbol
+        self._pending[symbol] = replace(order, receipt=receipt)
+        try:
+            self._append_order_event(
+                {
+                    "type": "receipt",
+                    "symbol": symbol,
+                    "receipt": receipt.model_dump(mode="json"),
+                }
+            )
+        except Exception:
+            logging.getLogger(self.market).exception(
+                "首次成交回报写入失败，改存快照后核实余仓"
+            )
+            self._unsaved_symbols.add(symbol)
+            self.retry_snapshot()
+
+    def _retain_confirmation(self, order, trade, clear_position):
+        symbol = order.intent.symbol
+        pending = replace(order, receipt=None, confirmed_trade=trade)
+        self._pending[symbol] = pending
+        try:
+            self._append_order_event(
+                {
+                    "type": "pending",
+                    "order": self._encode_order(pending),
+                    **self._order_state(
+                        symbol,
+                        self._positions.get(symbol),
+                        self._observations.get(symbol),
+                    ),
+                    "clear_position": clear_position,
+                }
+            )
+        except Exception:
+            logging.getLogger(self.market).exception(
+                "备用记录写入失败，改存已确认成交快照"
+            )
+            self._unsaved_symbols.add(symbol)
+            self.retry_snapshot()
+
+    def _simulation_fill(self, trade):
+        fill = SimulatedFill.from_trade(trade)
+        if fill.execution_id in self.history.unwritten:
+            raise ValueError("模拟成交编号重复，保留原始文件")
+        return fill
+
+    def _check_simulation(self, trade, symbol, position, observation, clear_position):
+        fill = self._simulation_fill(trade)
+        previous = self._positions.get(symbol)
+        if (
+            fill.symbol != symbol
+            or (position is None) != clear_position
+            or (
+                position is not None
+                and (
+                    position.position_id != fill.position_id
+                    or any(
+                        trade.get(key) != value
+                        for key, value in _history_position(position).items()
+                    )
+                )
+            )
+            or (fill.action == "OPEN") != (previous is None)
+            or (
+                previous is not None
+                and (
+                    previous.position_id != fill.position_id
+                    or previous.name != fill.name
+                    or previous.entry_price != fill.before.entry_price
+                    or previous.dca_count != fill.before.dca_count
+                    or format_strategy_tags(previous.strategy) != fill.before.strategy
+                )
+            )
+            or clear_position != (fill.remaining_quantity == 0)
+        ):
+            raise ValueError("模拟成交与持仓状态不一致，保留原始文件")
+        if clear_position and (
+            observation is None
+            or observation.reopen_pending_date
+            != market_time(fill.signal_time).date().isoformat()
+            or observation.earliest_open_timestamp is not None
+            or StrategyTag.N in observation.strategy
+        ):
+            raise ValueError("模拟全平缺少对应交易日的观察冷却，保留原始文件")
+
+    def commit_fill(
+        self,
+        symbol,
+        position,
+        observation,
+        trade,
+        *,
+        durable,
+        clear_position,
+        pending_holding,
+        verified_holding: VerifiedHolding | None,
+    ):
+        if self.market == "AUTOA":
+            self._check_simulation(trade, symbol, position, observation, clear_position)
+            self._write_resolution(symbol, position, observation, clear_position, trade)
+        if verified_holding is not None:
+            # 解除写入失败时，重试比较最近一次核实的仓量，不从首次成交流水倒推。
+            self._pending[symbol] = replace(
+                self._pending[symbol], verified_holding=verified_holding
+            )
+        if pending_holding is None:
+            self._pending_holdings.pop(symbol, None)
+        else:
+            self._pending_holdings[symbol] = pending_holding
+        self.apply(
+            StatePatch(
+                positions=((symbol, position),), observations=((symbol, observation),)
+            )
+        )
+        self.resolve_order(
+            symbol, durable=durable, clear_position=clear_position, trade=trade
+        )
+
+    def resolve_order(self, symbol, *, durable=False, clear_position=False, trade=None):
+        pending = self._pending.get(symbol)
+        if pending is not None and pending.confirmed_trade is not None:
+            trade = pending.confirmed_trade
+        if trade is not None:
+            trade = self._enqueue_trade(trade)
         if durable:
             position = None if clear_position else self._positions.get(symbol)
             observation = self._observations.get(symbol)
-            self._append_order_event(
-                {
-                    "type": "resolved",
-                    "symbol": symbol,
-                    "position": self._encode_position(position) if position else None,
-                    "observation": observation.model_dump(mode="json")
-                    if observation
-                    else None,
-                }
-            )
+            try:
+                self._write_resolution(
+                    symbol, position, observation, clear_position, trade
+                )
+            except Exception:
+                if trade is not None and pending is not None:
+                    if clear_position:
+                        self._clear_position(symbol)
+                    self._retain_confirmation(
+                        self._pending[symbol], trade, clear_position
+                    )
+                raise
         if clear_position:
-            self._positions.pop(symbol, None)
+            self._clear_position(symbol)
         self._pending.pop(symbol, None)
+
+    def _enqueue_trade(self, trade):
+        try:
+            return self.history.enqueue_trade(trade)
+        except Exception:
+            logging.getLogger(self.market).exception("成交日志入队失败，保留至快照")
+            if (trade := validated_trade(trade)) is not None:
+                return self.history.unwritten.setdefault(trade["execution_id"], trade)
+            return None
 
     def _append_order_event(self, event):
         if not self._loaded:
             raise RuntimeError("状态未加载，禁止提交真实订单")
-        self._order_sequence += 1
+        sequence = self._order_sequence + 1
         payload = (
-            json.dumps({"sequence": self._order_sequence, **event}, ensure_ascii=False)
-            + "\n"
+            json.dumps({"sequence": sequence, **event}, ensure_ascii=False) + "\n"
         ).encode("utf-8")
-        mode = "r+b" if os.path.exists(self.order_journal_file) else "w+b"
-        with open(self.order_journal_file, mode) as stream:
-            # 上次追加失败或进程被终止时，丢弃未完整落下的尾行后再追加。
-            stream.seek(self._journal_valid_bytes)
-            stream.truncate()
-            try:
-                stream.write(payload)
-                stream.flush()
-                os.fsync(stream.fileno())
-            except BaseException:
-                # 未通过持久化确认的事件不能留作下次启动的真实 pending。
+        try:
+            with open(
+                self.order_journal_file, "r+b" if self._journal_valid_bytes else "a+b"
+            ) as stream:
+                if stream.seek(0, os.SEEK_END) < self._journal_valid_bytes:
+                    raise OSError("订单恢复日志短于已确认的写入位置")
                 stream.seek(self._journal_valid_bytes)
                 stream.truncate()
-                stream.flush()
                 try:
+                    if stream.write(payload) != len(payload):
+                        raise OSError("订单恢复事件未完整写入")
+                    stream.flush()
                     os.fsync(stream.fileno())
-                except OSError:
-                    pass
+                except BaseException:
+                    stream.seek(self._journal_valid_bytes)
+                    stream.truncate()
+                    stream.flush()
+                    try:
+                        os.fsync(stream.fileno())
+                    except OSError:
+                        pass
+                    raise
+                self._journal_valid_bytes += len(payload)
+                self._order_sequence = sequence
+        except OSError:
+            if self._order_sequence != sequence:
                 raise
-            self._journal_valid_bytes = stream.tell()
+            # 同步成功后关闭句柄报错不能把同一次模拟成交当作未发生。
+            logging.getLogger(self.market).exception("恢复事件已同步，但关闭文件失败")
 
     def _load_order_journal(self):
         self._journal_valid_bytes = 0
-        if not os.path.exists(self.order_journal_file):
-            return
-        with open(self.order_journal_file, "rb") as stream:
-            for line in stream:
+        with ExitStack() as stack:
+            try:
+                journal = stack.enter_context(open(self.order_journal_file, "rb"))
+            except FileNotFoundError:
+                return
+            for line in journal:
                 if not line.endswith(b"\n"):
                     break
                 event = json.loads(line)
@@ -355,37 +820,56 @@ class TradingState:
                     raise ValueError("订单日志序号无效")
                 if sequence > self._order_sequence:
                     if event["type"] == "pending":
-                        self.remember_order(self._decode_pending(event["order"]))
-                    elif event["type"] == "resolved":
+                        order = self._decode_pending(event["order"])
+                        if "position" in event:
+                            self._restore_order_state(event)
+                        else:
+                            self._restore_submit_state(order, event)
+                        self.remember_order(order)
+                    elif event["type"] == "receipt":
                         symbol = event["symbol"]
-                        self.apply(
+                        order = self._pending.get(symbol)
+                        if order is not None:
+                            receipt = self._decode_receipt(event.get("receipt"), order)
+                            if receipt is not None:
+                                self._pending[symbol] = replace(order, receipt=receipt)
+                    elif event["type"] == "recovered":
+                        self._restore_recovery(event)
+                    elif event["type"] in ("flat", "account"):
+                        self._apply_patch(
                             StatePatch(
-                                positions=(
-                                    (
-                                        symbol,
-                                        self.decode_position(event["position"])
-                                        if event["position"]
-                                        else None,
-                                    ),
+                                positions=tuple(
+                                    (k, self.decode_position(k, v) if v else None)
+                                    for k, v in event.get("positions", {}).items()
                                 ),
-                                observations=(
-                                    (
-                                        symbol,
-                                        Observation.model_validate(event["observation"])
-                                        if event["observation"]
-                                        else None,
-                                    ),
+                                observations=tuple(
+                                    (k, Observation.model_validate(v) if v else None)
+                                    for k, v in event["observations"].items()
+                                ),
+                                confirmed_flat=tuple(event["symbols"]),
+                                verified_held=tuple(
+                                    (k, VerifiedHolding.model_validate(v))
+                                    for k, v in event.get("verified_held", {}).items()
                                 ),
                             )
                         )
-                        self.resolve_order(symbol)
+                    elif event["type"] == "resolved":
+                        trade = event.get("trade")
+                        self._restore_order_state(event)
+                        self.resolve_order(event["symbol"], trade=trade)
                     else:
                         raise ValueError("订单日志事件无效")
                     self._order_sequence = sequence
                 self._journal_valid_bytes += len(line)
 
-    def decode_position(self, row):
+    def _legacy_position_id(self, symbol, row):
+        # 旧快照和旧待确认订单可能保存了同一仓的不同均价、轨道和次数。
+        return f"legacy:{self.market}:{symbol}:{row['position_side']}:{row['date']}"
+
+    def decode_position(self, symbol, row):
         data = row.copy()
+        if "position_id" not in data:
+            data["position_id"] = self._legacy_position_id(symbol, data)
         threshold = data.pop("stop_guard_threshold", 0.0)
         data.pop("close_side", None)
         if self.market == "AUTOBN":
@@ -395,6 +879,7 @@ class TradingState:
         return Position.model_validate(data)
 
     def load(self):
+        self._loaded = False
         with open(self.filename, "r", encoding="utf-8") as stream:
             data = json.load(stream)
         if not isinstance(data, dict) or any(
@@ -402,7 +887,7 @@ class TradingState:
         ):
             raise ValueError("状态文件格式错误")
         positions = {
-            k: self.decode_position(v) for k, v in data.get("POSITIONS", {}).items()
+            k: self.decode_position(k, v) for k, v in data.get("POSITIONS", {}).items()
         }
         observations = {
             k: Observation.model_validate(v)
@@ -414,6 +899,10 @@ class TradingState:
         pending = {k: self._decode_pending(v) for k, v in raw_pending.items()}
         self._positions, self._observations = positions, observations
         self._pending = pending
+        self._pending_holdings = {
+            symbol: PendingHolding.model_validate(row)
+            for symbol, row in data.get("PENDING_HOLDINGS", {}).items()
+        }
         self._extras = {
             k: v
             for k, v in data.items()
@@ -422,18 +911,62 @@ class TradingState:
                 "POSITIONS",
                 "OBSERVATIONS",
                 "PENDING_ORDERS",
+                "PENDING_HOLDINGS",
                 "ORDER_JOURNAL_SEQUENCE",
+                "UNWRITTEN_TRADES",
+                "RECOVERY_IDS",
             )
         }
+        self._unsaved_symbols.clear()
+        self._recovery_ids.clear()
+        recovery_ids = data.get("RECOVERY_IDS", [])
+        if isinstance(recovery_ids, list):
+            for row in recovery_ids:
+                self._restore_recovery(row)
+        unwritten = data.get("UNWRITTEN_TRADES", [])
+        if isinstance(unwritten, list):
+            for row in unwritten:
+                if self.market == "AUTOA":
+                    self._simulation_fill(row)
+                self._enqueue_trade(row)
+        elif self.market == "AUTOA":
+            raise ValueError("模拟市场待归档成交格式错误")
+        else:
+            logging.getLogger(__name__).error("待归档成交格式错误，继续恢复订单和持仓")
         self._order_sequence = int(data.get("ORDER_JOURNAL_SEQUENCE", 0))
         self._load_order_journal()
+        for order in self._pending.values():
+            if order.confirmed_trade:
+                self._enqueue_trade(order.confirmed_trade)
         self._loaded = True
+
+    def _decode_receipt(self, raw, order):
+        try:
+            receipt = FillReceipt.model_validate(raw)
+            if (
+                receipt.client_order_id == order.client_order_id
+                and receipt.symbol == order.intent.symbol
+                and receipt.position_id == order.intent.position.position_id
+                and receipt.action == order.intent.kind.value
+                and order.confirmed_trade is None
+            ):
+                return receipt
+        except ValidationError:
+            pass
+        logging.getLogger(self.market).warning("成交回报缺失或与原单不符，按原单号补查")
+        return None
 
     def _decode_pending(self, row):
         raw = row.copy()
         intent = raw.pop("intent").copy()
         intent["kind"] = ActionKind(intent["kind"])
         position = intent["position"].copy()
+        if "position_id" not in position:
+            position["position_id"] = (
+                raw["client_order_id"]
+                if intent["kind"] == ActionKind.OPEN and raw.get("client_order_id")
+                else self._legacy_position_id(intent["symbol"], position)
+            )
         guard = position.pop("guard", None)
         if guard:
             position["guard"] = (
@@ -444,7 +977,33 @@ class TradingState:
         intent["position"] = Position.model_validate(position)
         if intent.get("observation"):
             intent["observation"] = Observation.model_validate(intent["observation"])
-        return PreparedOrder(TradeIntent(**intent), **raw)
+        if raw.get("signal") is not None:
+            try:
+                raw["signal"] = OrderSignal.model_validate(raw["signal"])
+            except ValidationError:
+                logging.getLogger(self.market).warning(
+                    "原订单信号数据无效，仅恢复订单本身"
+                )
+                raw["signal"] = None
+        raw["quantity_step"] = positive_number(raw.get("quantity_step"))
+        raw["close_account_entry"] = positive_number(raw.get("close_account_entry"))
+        raw["position_ended"] = raw.get("position_ended") is True
+        if raw.get("confirmed_trade") is not None:
+            trade = validated_trade(raw["confirmed_trade"])
+            raw["confirmed_trade"] = (
+                trade
+                if trade and trade["execution_id"] == raw.get("client_order_id")
+                else None
+            )
+        receipt = raw.pop("receipt", None)
+        if raw.get("verified_holding") is not None:
+            raw["verified_holding"] = VerifiedHolding.model_validate(
+                raw["verified_holding"]
+            )
+        order = PreparedOrder(TradeIntent(**intent), **raw)
+        if receipt is not None:
+            order = replace(order, receipt=self._decode_receipt(receipt, order))
+        return order
 
     @staticmethod
     def _encode_position(position):
@@ -463,6 +1022,22 @@ class TradingState:
     @staticmethod
     def _encode_order(order):
         row = vars(order).copy()
+        if order.signal:
+            row["signal"] = order.signal.model_dump(mode="json", exclude_unset=True)
+        if order.receipt is None:
+            del row["receipt"]
+        else:
+            row["receipt"] = order.receipt.model_dump(mode="json")
+        if order.close_account_entry is None:
+            del row["close_account_entry"]
+        if order.verified_holding is None:
+            del row["verified_holding"]
+        else:
+            row["verified_holding"] = order.verified_holding.model_dump()
+        if order.confirmed_trade is None:
+            del row["confirmed_trade"]
+        if not order.position_ended:
+            del row["position_ended"]
         intent = vars(order.intent).copy()
         intent["kind"] = order.intent.kind.value
         intent["position"] = order.intent.position.model_dump(mode="json")
@@ -484,6 +1059,20 @@ class TradingState:
                 k: v.model_dump(mode="json") for k, v in self._observations.items()
             },
         }
+        if self._recovery_ids:
+            orphan_ids = [
+                {"symbol": symbol, "side": side, "position_id": position_id}
+                for (symbol, side), position_id in self._recovery_ids.items()
+                if symbol not in self._positions
+            ]
+            if orphan_ids:
+                data["RECOVERY_IDS"] = orphan_ids
+        if self._pending_holdings:
+            data["PENDING_HOLDINGS"] = {
+                k: v.model_dump(mode="json") for k, v in self._pending_holdings.items()
+            }
+        if self.history.unwritten:
+            data["UNWRITTEN_TRADES"] = list(self.history.unwritten.values())
         if self._order_sequence:
             data["ORDER_JOURNAL_SEQUENCE"] = self._order_sequence
         if self._pending:
@@ -511,9 +1100,12 @@ class TradingState:
                 stream.flush()
                 os.fsync(stream.fileno())
             os.replace(temporary_name, self.filename)
+            self._unsaved_symbols.clear()
             # 快照带有日志序号；这里中断也不会重复重放旧事件覆盖更新后的轨道。
-            if os.path.exists(self.order_journal_file):
+            try:
                 os.remove(self.order_journal_file)
+            except FileNotFoundError:
+                pass
             self._journal_valid_bytes = 0
         finally:
             if temporary_name is not None and os.path.exists(temporary_name):
@@ -534,10 +1126,195 @@ class TradeIntent:
 
 
 @dataclass(frozen=True)
+class OIReading:
+    value: float
+    time_ms: int | None = None
+
+    @classmethod
+    def from_row(cls, value, row):
+        try:
+            timestamp = BinanceMarketData._bar_timestamp_ms(row)
+        except ValueError, OverflowError, TypeError:
+            timestamp = None
+        return cls(value, timestamp)
+
+
+@dataclass(frozen=True)
+class EntryConfirmation:
+    """confirmed 为 None 表示未能完成确认，已取到的读数仍供回放。"""
+
+    confirmed: bool | None
+    oi: OIReading | Literal["unavailable"] | None = None
+    oi_1h_peak: OIReading | Literal["unavailable"] | None = None
+    ratio: float | None = None
+    threshold: float | None = None
+
+
+@dataclass(frozen=True)
+class DecisionInputs:
+    """仅在实际决策时取值。None 表示没有查询，与查不到有效值不同。"""
+
+    atr: float
+    oi_5m: OIReading | Literal["unavailable"] | None = None
+    oi_1h_peak: OIReading | Literal["unavailable"] | None = None
+    recovered_oi_threshold: float | Literal["unavailable"] | None = None
+    exit_only: bool = False
+
+
+@dataclass(frozen=True)
 class Decision:
     patch: StatePatch = field(default_factory=StatePatch)
     intent: TradeIntent | None = None
     proceed: bool = True
+    inputs: DecisionInputs | None = None
+    confirmation: EntryConfirmation | None = None
+
+
+class OrderSignal(BaseModel):
+    model_config = ConfigDict(frozen=True, allow_inf_nan=False)
+    signal_time: AwareDatetime
+    strategy_version: str | None
+    quote_ms: int | None = Field(default=None, strict=True, gt=0)
+    high: float | None = None
+    low: float | None = None
+    volume: float | None = None
+    previous_volume: float | None = None
+    hl2: float | None = None
+    atr: float | None = None
+    oi_5m: OIReading | Literal["unavailable"] | None = None
+    oi_1h_peak: OIReading | Literal["unavailable"] | None = None
+    recovered_oi_threshold: float | Literal["unavailable"] | None = None
+    exit_only: bool = False
+    reversal: bool | Literal["unavailable"] = False
+    reversal_oi_5m: OIReading | Literal["unavailable"] | None = None
+    reversal_oi_1h_peak: OIReading | Literal["unavailable"] | None = None
+
+    @field_validator("strategy_version", mode="before")
+    @classmethod
+    def valid_version(cls, value):
+        return (
+            value
+            if isinstance(value, str) and re.fullmatch(r"[0-9a-f]{16}", value)
+            else None
+        )
+
+
+class SimulatedPosition(BaseModel):
+    model_config = ConfigDict(frozen=True, allow_inf_nan=False)
+    position_side: Literal["LONG"]
+    strategy: str
+    entry_price: float = Field(strict=True, gt=0)
+    dca_count: int = Field(strict=True, ge=0)
+
+
+class SimulatedFill(SimulatedPosition):
+    market: Literal["AUTOA"]
+    simulated: Literal[True]
+    execution_id: str = Field(min_length=1)
+    name: str
+    before: SimulatedPosition | None
+    signal_time: AwareDatetime
+    close_status: Literal["full", "partial"] | None
+    close_reason: str | None
+    long_short_ratio: str | None
+    basis_rate: str | None
+    order_quantity: float = Field(strict=True, gt=0)
+    action: Literal["OPEN", "ADD", "CLOSE"]
+    symbol: str
+    position_id: str = Field(min_length=1)
+    confirmed_time: AwareDatetime
+    quantity: float = Field(strict=True, gt=0)
+    strategy_quantity: float = Field(strict=True, gt=0)
+    signal_price: float = Field(strict=True, gt=0)
+    fill_price: float = Field(strict=True, gt=0)
+    order_close_ratio: float | None = Field(strict=True, gt=0, le=1)
+    close_entry_price: float | None = Field(strict=True, gt=0)
+    remaining_quantity: float | None = Field(strict=True, ge=0)
+
+    @classmethod
+    def from_trade(cls, trade):
+        if not validated_trade(trade):
+            raise ValueError("模拟成交缺少可恢复的流水")
+        fill = cls.model_validate(trade)
+        previous = fill.before
+        for value in (fill.symbol, fill.name, fill.execution_id):
+            history_text(value, required=True)
+        history_text(f"{fill.name} {fill.symbol}")
+        for value in (
+            fill.strategy,
+            fill.close_reason,
+            fill.long_short_ratio,
+            fill.basis_rate,
+        ):
+            history_text(value)
+        closing = fill.action == "CLOSE"
+        if (
+            (previous is None) != (fill.action == "OPEN")
+            or fill.dca_count
+            != (previous.dca_count if previous else 0) + (fill.action == "ADD")
+            or fill.quantity != fill.strategy_quantity
+            or fill.quantity > fill.order_quantity
+            or fill.fill_price != fill.signal_price
+            or closing != (fill.order_close_ratio is not None)
+            or closing != (fill.close_entry_price is not None)
+            or closing != (fill.remaining_quantity is not None)
+            or closing != (fill.close_status is not None)
+        ):
+            raise ValueError("模拟成交量价或平仓字段不一致")
+        if closing:
+            shares = ASHARE_LOT_SIZE * (1 + fill.dca_count)
+            if (
+                fill.order_quantity != shares
+                or fill.quantity + fill.remaining_quantity != shares
+                or fill.order_close_ratio != 1
+                or fill.close_status
+                != ("full" if fill.remaining_quantity == 0 else "partial")
+                or not math.isfinite(
+                    (fill.signal_price - fill.entry_price) * fill.quantity
+                )
+                or not math.isfinite(
+                    (fill.signal_price - fill.entry_price) / fill.entry_price * 100
+                )
+                or fill.close_entry_price != previous.entry_price
+                or fill.entry_price != previous.entry_price
+                or fill.strategy != previous.strategy
+            ):
+                raise ValueError("模拟平仓与原仓成本、数量或策略不一致")
+        elif fill.order_quantity != ASHARE_LOT_SIZE or fill.quantity != ASHARE_LOT_SIZE:
+            raise ValueError("模拟开仓和加仓必须按整手成交")
+        return fill
+
+
+class FillReceipt(BaseModel):
+    """已确认成交但尚未查完余仓，不是最终归档记录。"""
+
+    model_config = ConfigDict(frozen=True, allow_inf_nan=False, extra="forbid")
+    client_order_id: str = Field(min_length=1)
+    symbol: str
+    position_id: str
+    action: Literal["ADD", "CLOSE"]
+    confirmed_time: AwareDatetime
+    executed_quantity: float | None = Field(strict=True, gt=0)
+    fill_price: float | None = Field(strict=True, gt=0)
+    exchange_order_id: int | None = Field(strict=True, gt=0)
+    exchange_update_ms: int | None = Field(strict=True, gt=0)
+
+    def result(self, order):
+        holding = order.verified_holding
+        return ExecutionResult(
+            ExecutionStatus.FILLED,
+            self.executed_quantity or order.quantity,
+            order.price,
+            order.entry_price,
+            order.ratio,
+            order.quantity,
+            average_price=holding.entry_price if holding else None,
+            remaining_quantity=holding.quantity if holding else None,
+            executed_quantity=self.executed_quantity,
+            fill_price=self.fill_price,
+            exchange_order_id=self.exchange_order_id,
+            exchange_update_ms=self.exchange_update_ms,
+        )
 
 
 @dataclass(frozen=True)
@@ -552,6 +1329,13 @@ class PreparedOrder:
     notional: float = 0
     no_position: bool = False
     client_order_id: str = ""
+    signal: OrderSignal | None = None
+    quantity_step: float | None = None
+    receipt: FillReceipt | None = None
+    confirmed_trade: dict | None = None
+    position_ended: bool = False
+    verified_holding: VerifiedHolding | None = None
+    close_account_entry: float | None = None
 
 
 class ExecutionStatus(str, Enum):
@@ -580,6 +1364,11 @@ class ExecutionResult:
     original_quantity: str | float = 0
     average_price: float | None = None
     remaining_quantity: float | None = None
+    executed_quantity: float | None = None
+    fill_price: float | None = None
+    exchange_order_id: int | None = None
+    exchange_update_ms: int | None = None
+    fully_executed: bool = False
 
     @property
     def filled(self):
@@ -601,9 +1390,19 @@ class ScanCache:
     snapshot: tuple[str, ...] = ()
 
 
+@dataclass(frozen=True)
+class AccountPositions:
+    rows: tuple[Mapping, ...]
+    unverified: frozenset[str | None] = frozenset()
+
+    def verified(self, symbol):
+        # 无法识别标的的坏行使缺席证据失效，不能据此删除未出现的本地仓。
+        return None not in self.unverified and symbol not in self.unverified
+
+
 @dataclass
 class BinanceCache:
-    recovery_symbols: set[str] = field(default_factory=set)
+    recovery: dict[str, str | None] = field(default_factory=dict)
     universe: tuple[str, ...] = ()
     symbols_info: dict = field(default_factory=dict)
     lsr_1h: dict = field(default_factory=dict)
@@ -612,7 +1411,8 @@ class BinanceCache:
     oi_5m: dict = field(default_factory=dict)
     basis_rate: dict = field(default_factory=dict)
     bootstrap_attempted: bool = False
-    positions: tuple = ()
+    retry_positions: bool = False
+    positions: AccountPositions | None = None
     positions_at: datetime.datetime | None = None
     kline_history: dict = field(default_factory=dict)
 
@@ -666,160 +1466,6 @@ def sample_probability(data, value, *, pandas_sample=False):
             else 0.0
         )
     return chebyshev_result(mean, std, value)
-
-
-class CloseRecordManager:
-    """
-    由主入口创建并注入两个策略的平仓记录管理器
-
-    功能：将AUTOBN和AUTOA的平仓记录分别写入Excel的不同sheet
-    特点：
-        - 线程安全：使用锁保护写入操作
-        - 自动创建：文件不存在时自动创建
-        - 分sheet存储：AUTOBN写入"币安期货"，AUTOA写入"A股"
-        - 追加模式：每次平仓追加一行记录
-    """
-
-    def __init__(self, filename=None):
-        self._excel_file = filename or os.path.join(
-            os.path.dirname(__file__), "close_records.xlsx"
-        )
-        self._lock = threading.Lock()
-        self._logger = logging.getLogger("CloseRecordManager")
-        self._pending_records = []
-        self._batch_lock = None
-        self._batch_lock_loop = None
-
-    # Sheet名称映射
-    SHEET_NAMES = MappingProxyType(
-        {
-            "AUTOBN": "币安期货",
-            "AUTOA": "A股",
-        }
-    )
-
-    # Excel列定义
-    COLUMNS = (
-        "平仓时间",
-        "交易品种",  # symbol 或 股票代码
-        "持仓方向",  # LONG/SHORT
-        "开仓价格",
-        "平仓价格",
-        "平仓数量",
-        "平仓盈亏(USDT/CNY)",
-        "平仓收益率",
-        "平仓比例",
-        "策略标签",  # Supertrend/BZ/BD 等
-        "平仓依据",
-        "多空比",
-        "基差率",
-        "订单编号",
-    )
-
-    def _record_close_batch(self, records):
-        with self._lock:
-            existing_sheets = {}
-            if os.path.exists(self._excel_file):
-                try:
-                    with pd.ExcelFile(self._excel_file, engine="openpyxl") as xls:
-                        for name in xls.sheet_names:
-                            existing_sheets[name] = pd.read_excel(xls, sheet_name=name)
-                except Exception:
-                    pass
-
-            records_by_sheet = {}
-            for record in records:
-                sheet_name = self.SHEET_NAMES.get(record["source"], record["source"])
-                records_by_sheet.setdefault(sheet_name, []).append(
-                    {key: value for key, value in record.items() if key != "source"}
-                )
-
-            for sheet_name, sheet_records in records_by_sheet.items():
-                df = existing_sheets.get(sheet_name, pd.DataFrame(columns=self.COLUMNS))
-                existing_sheets[sheet_name] = pd.concat(
-                    [df, pd.DataFrame(sheet_records)], ignore_index=True
-                )
-                combined = existing_sheets[sheet_name]
-                if "订单编号" in combined:
-                    order_ids = combined["订单编号"]
-                    duplicate = (
-                        order_ids.notna() & order_ids.ne("") & order_ids.duplicated()
-                    )
-                    existing_sheets[sheet_name] = combined[~duplicate]
-
-            with pd.ExcelWriter(self._excel_file, engine="openpyxl") as writer:
-                for name, data in existing_sheets.items():
-                    data.to_excel(writer, sheet_name=name, index=False)
-
-    def enqueue_close(
-        self,
-        source: str,
-        symbol: str,
-        position_side: str,
-        entry_price: float,
-        close_price: float,
-        close_amount: float,
-        realized_pnl: float,
-        pnl_percent: float,
-        close_ratio: float = 1.0,
-        strategy_tag: str = "",
-        close_reason: str = "",
-        long_short_ratio: str = "",
-        basis_rate: str = "",
-        execution_id: str = "",
-    ):
-        record = {
-            "source": source,
-            "平仓时间": datetime.datetime.now(MARKET_TIMEZONE).strftime(
-                "%Y-%m-%d %H:%M:%S"
-            ),
-            "交易品种": symbol,
-            "持仓方向": position_side,
-            "开仓价格": entry_price,
-            "平仓价格": close_price,
-            "平仓数量": close_amount,
-            "平仓盈亏(USDT/CNY)": realized_pnl,
-            "平仓收益率": f"{pnl_percent:.2%}",
-            "平仓比例": f"{close_ratio:.2%}",
-            "策略标签": strategy_tag,
-            "平仓依据": close_reason,
-            "多空比": long_short_ratio,
-            "基差率": basis_rate,
-            "订单编号": execution_id,
-        }
-        self._pending_records.append(record)
-        return record
-
-    async def flush_pending_records(self):
-        if not self._pending_records:
-            return
-        current_loop = asyncio.get_running_loop()
-        if self._batch_lock is None or self._batch_lock_loop is not current_loop:
-            self._batch_lock = asyncio.Lock()
-            self._batch_lock_loop = current_loop
-        async with self._batch_lock:
-            records = self._pending_records[:]
-            if not records:
-                return
-            # 线程写入无法被 asyncio 取消；保持锁直到写入结果确定，避免重试重复记账。
-            write_task = asyncio.create_task(
-                asyncio.to_thread(self._record_close_batch, records)
-            )
-            try:
-                await asyncio.shield(write_task)
-            except asyncio.CancelledError:
-                try:
-                    await write_task
-                except Exception:
-                    self._logger.exception("平仓记录写入失败，保留待重试")
-                else:
-                    del self._pending_records[: len(records)]
-                raise
-            except Exception:
-                self._logger.exception("平仓记录写入失败，保留待重试")
-                return
-            del self._pending_records[: len(records)]
-            self._logger.info(f"平仓记录保存完成，共{len(records)}条")
 
 
 class HttpSession:
@@ -1140,18 +1786,53 @@ class BinanceGateway:
             "maintenance": float(info.get("accountMaintMargin", 0) or 0),
         }
 
-    async def _position_rows(self, symbol=None):
+    async def position_snapshot(self, symbol=None) -> AccountPositions:
         args = {"symbol": symbol, "recv_window": 60000} if symbol else {}
         rows = await self.call(
             self.papi_client.rest_api.query_um_position_information, **args
         )
-        if not isinstance(rows, list) or any(
-            not isinstance(row, dict)
-            or not {"symbol", "positionSide", "positionAmt"}.issubset(row)
-            for row in rows
-        ):
-            raise ValueError("币安持仓响应不完整，不能当作空仓")
-        return rows
+        if not isinstance(rows, list):
+            raise TypeError("币安持仓响应不是列表")
+        seen, unverified = set(), set()
+        active = []
+        for row in rows:
+            code = row.get("symbol") if isinstance(row, dict) else None
+            if (
+                not isinstance(code, str)
+                or not code
+                or code != code.strip()
+                or (symbol is not None and code != symbol)
+            ):
+                unverified.add(None)
+                continue
+            side, raw = row.get("positionSide"), row.get("positionAmt")
+            if side not in ("LONG", "SHORT", "BOTH") or (code, side) in seen:
+                unverified.add(code)
+                continue
+            seen.add((code, side))
+            try:
+                size = Decimal(str(raw))
+            except InvalidOperation:
+                unverified.add(code)
+                continue
+            if size.is_zero():
+                continue
+            if (
+                side == "BOTH"
+                or not size.is_finite()
+                or not 0 < abs(float(size)) < math.inf
+            ):
+                unverified.add(code)
+                continue
+            active.append(row)
+        return AccountPositions(
+            tuple(
+                MappingProxyType(row.copy())
+                for row in active
+                if row["symbol"] not in unverified
+            ),
+            frozenset(unverified),
+        )
 
     async def confirm_no_exposure(self, symbol):
         """仅明确无挂单且该标的所有方向均为空时允许解除待确认。"""
@@ -1160,21 +1841,16 @@ class BinanceGateway:
             orders = await self.call(query, symbol=symbol, recv_window=60000)
             if not isinstance(orders, list) or orders:
                 return False
-        rows = await self._position_rows(symbol)
-        for row in rows:
-            if row["symbol"] != symbol or row["positionSide"] not in ("LONG", "SHORT", "BOTH"):
-                return False
-            if not Decimal(str(row["positionAmt"])).is_zero():
-                return False
-        return True
+        return not await self.positions(symbol)
 
     async def positions(self, symbol=None, position_side=None):
-        rows = await self._position_rows(symbol)
+        snapshot = await self.position_snapshot(symbol)
+        if snapshot.unverified:
+            raise ValueError("币安持仓数据不完整，不能据此确认空仓或增加敞口")
         return [
             row
-            for row in rows
-            if float(row.get("positionAmt", 0) or 0) != 0
-            and (position_side is None or row.get("positionSide") == position_side)
+            for row in snapshot.rows
+            if position_side is None or row["positionSide"] == position_side
         ]
 
     async def position_amount(self, symbol, position_side=None):
@@ -1182,9 +1858,9 @@ class BinanceGateway:
             rows = await self.positions(symbol, position_side)
             for row in reversed(rows):
                 if row.get("symbol") == symbol:
-                    return abs(float(row["positionAmt"])), float(
-                        row.get("entryPrice", 0) or 0
-                    )
+                    return abs(float(row["positionAmt"])), positive_number(
+                        row.get("entryPrice")
+                    ) or 0.0
             return 0.0, 0.0
         except Exception:
             return None
@@ -1583,7 +2259,7 @@ class BinanceMarketData(MarketData):
             or value[1][0] != now_ms // self.KLINE_INTERVAL_MS * self.KLINE_INTERVAL_MS
         ):
             return None
-        return value[1]
+        return value
 
     async def wait_ready(self, symbol):
         event = self._slot_events.get(symbol)
@@ -1608,29 +2284,40 @@ class BinanceMarketData(MarketData):
     async def account_positions(self, now):
         # 日报和紧随其后的刷新处于同一轮、同一把锁内，复用已确认的账户响应。
         if self.cache.positions_at != now:
-            rows = await self.gateway.positions()
-            self.cache.positions = tuple(MappingProxyType(row.copy()) for row in rows)
+            self.cache.retry_positions = True
+            snapshot = await self.gateway.position_snapshot()
+            self.cache.retry_positions = bool(snapshot.unverified)
+            self.cache.positions = snapshot
             self.cache.positions_at = now
+            if snapshot.unverified:
+                self.logger.warning(
+                    "持仓响应含异常行，保留未核实仓位，下一轮重试账户核对"
+                )
         return self.cache.positions
 
     def positions_snapshot(self, now):
         return self.cache.positions if self.cache.positions_at == now else None
 
     def recovery_symbols(self):
-        return tuple(self.cache.recovery_symbols)
+        return tuple(self.cache.recovery)
 
-    def require_position_recovery(self, symbol):
-        self.cache.recovery_symbols.add(symbol)
+    def require_position_recovery(self, symbol, side=None):
+        self.cache.recovery[symbol] = side
 
-    def resolve_position_recovery(self, symbol):
-        self.cache.recovery_symbols.discard(symbol)
+    def resolve_position_recovery(self, symbol, *, matched_side=None):
+        if matched_side is None or self.cache.recovery.get(symbol) == matched_side:
+            self.cache.recovery.pop(symbol, None)
 
-    async def bootstrap(self, now):
-        if self.cache.bootstrap_attempted:
+    async def bootstrap(self, now, *, verify_positions=False):
+        if self.cache.bootstrap_attempted or self.cache.universe:
+            self.cache.bootstrap_attempted = True
+            if self.cache.retry_positions or verify_positions:
+                try:
+                    await self.account_positions(now)
+                except Exception:
+                    self.logger.exception("重试账户核对失败，保留本地状态")
             return False
         self.cache.bootstrap_attempted = True
-        if self.cache.universe:
-            return False
         try:
             return await self.refresh(now)
         except Exception:
@@ -1666,9 +2353,7 @@ class BinanceMarketData(MarketData):
                     raise ValueError("交易对数量精度无效")
                 metadata[row["symbol"]] = {
                     "quotePrecision": row["quotePrecision"],
-                    "quantityPrecision": Decimal("1")
-                    if precision == 0
-                    else Decimal(f"0.{'1' * precision}"),
+                    "quantityPrecision": Decimal(f"1e-{precision}"),
                 }
         except (KeyError, TypeError, ValueError) as error:
             self.logger.warning(
@@ -1686,7 +2371,7 @@ class BinanceMarketData(MarketData):
         current = self._latest_bar(symbol)
         if current is None:
             return MarketBars()
-        d = current[0]
+        d = current[1][0]
         try:
             history = self.cache.kline_history.get(symbol)
             # 唯一写入入口已完整校验并转为不可变元组；复用时只检查周期边界。
@@ -1708,10 +2393,11 @@ class BinanceMarketData(MarketData):
                     f"{symbol}历史日K仅{len(history)}根，需要29根，本次跳过"
                 )
             current = self._latest_bar(symbol)
-            if current is None or current[0] != d:
+            if current is None or current[1][0] != d:
                 self.logger.warning(f"历史请求期间WS失效或跨日 symbol={symbol}")
                 return MarketBars()
-            return MarketBars.from_binance((*history, current))
+            quote_ms, bar = current
+            return MarketBars.from_binance((*history, bar), quote_ms=quote_ms)
         except InsufficientKlineHistory:
             raise
         except Exception:
@@ -1876,7 +2562,7 @@ class BinanceMarketData(MarketData):
         return result
 
     async def bd_oi_windows(self, symbol, dtn: datetime):
-        """返回BD入池实时窗口和开仓使用的已完成日线OI窗口。"""
+        """BD 入池及开仓共用的最新持仓量和已完成日线持仓量。"""
         oi_1d = await self.oi_history(symbol, dtn, "1d")
         if not oi_1d or len(oi_1d) < self.OI_QUERY_LIMIT:
             return None, None
@@ -1886,9 +2572,11 @@ class BinanceMarketData(MarketData):
             return None, None
         latest_oi_5m = oi_5m[-1]
 
-        completed_oi = [float(item["sumOpenInterest"]) for item in oi_1d]
-        realtime_oi = completed_oi + [float(latest_oi_5m["sumOpenInterest"])]
-        return realtime_oi, completed_oi
+        completed = tuple(float(item["sumOpenInterest"]) for item in oi_1d)
+        latest = OIReading.from_row(
+            float(latest_oi_5m["sumOpenInterest"]), latest_oi_5m
+        )
+        return latest, completed
 
     async def lsr_1h(self, symbol: str, dtn: datetime):
         """缓存BZ做多所需的1h多空人数比，末根对上UTC小时边界就不拉。"""
@@ -2173,7 +2861,9 @@ class AshareMarketData(MarketData):
             expected = now.replace(hour=15, minute=0, second=0, microsecond=0)
         if expected - quote_time > self.MAX_QUOTE_AGE:
             raise ValueError("腾讯当日行情已过期")
-        return self._ohlcv((quote[i] for i in (5, 33, 34, 3, 6)), realtime=True)
+        bar = self._ohlcv((quote[i] for i in (5, 33, 34, 3, 6)), realtime=True)
+        bar["quote_ms"] = int(quote_time.timestamp() * 1000)
+        return bar
 
     async def _quote_payload(self, code):
         symbol = self._symbol(code)
@@ -2348,11 +3038,13 @@ class AshareMarketData(MarketData):
                 or not history["date"].is_monotonic_increasing
             ):
                 raise ValueError("腾讯历史日线乱序或重复")
+            quote_ms = current_bar.pop("quote_ms")
             return MarketBars.from_frame(
                 pd.concat(
                     [history, pd.DataFrame([{"date": end_date, **current_bar}])],
                     ignore_index=True,
-                )
+                ),
+                quote_ms=quote_ms,
             )
         except Exception as error:
             self.logger.warning(
@@ -2365,7 +3057,9 @@ class TradeExecutor(ABC):
     REQUIRES_ORDER_JOURNAL = False
 
     @abstractmethod
-    async def prepare(self, intent: TradeIntent) -> PreparedOrder | None: ...
+    async def prepare(
+        self, intent: TradeIntent, *, on_holding=None
+    ) -> PreparedOrder | None: ...
 
     @abstractmethod
     async def submit(self, order: PreparedOrder) -> ExecutionResult: ...
@@ -2377,6 +3071,10 @@ class TradeExecutor(ABC):
         self, order: PreparedOrder, result: ExecutionResult
     ) -> ExecutionResult:
         return result
+
+
+def crosses_add_threshold(side, price, entry, atr):
+    return price < entry - atr if side == PositionSide.LONG else price > entry + atr
 
 
 class BinanceExecutor(TradeExecutor):
@@ -2414,8 +3112,7 @@ class BinanceExecutor(TradeExecutor):
         self.leverage, self.health4open = leverage, health4open
         self._missing_orders: dict[str, str] = {}
 
-    def close_quantity(self, symbol, amount, ratio):
-        precision = self.market_data.precision(symbol)
+    def close_quantity(self, symbol, amount, ratio, precision):
         if precision is None:
             if ratio == 1:
                 return amount
@@ -2425,7 +3122,7 @@ class BinanceExecutor(TradeExecutor):
             Decimal(str(amount * ratio)).quantize(precision, rounding=ROUND_DOWN)
         )
 
-    async def prepare(self, intent):
+    async def prepare(self, intent, *, on_holding=None):
         try:
             if intent.kind == ActionKind.CLOSE:
                 amount_price = await self.gateway.position_amount(
@@ -2439,12 +3136,19 @@ class BinanceExecutor(TradeExecutor):
                     return PreparedOrder(
                         intent, 0, intent.price, entry, no_position=True
                     )
+                if on_holding is not None:
+                    on_holding(
+                        VerifiedHolding(
+                            quantity=amount, entry_price=positive_number(entry)
+                        )
+                    )
                 ratio = (
                     1
                     if amount * intent.ratio * intent.price < self.MIN_NOTIONAL
                     else intent.ratio
                 )
-                quantity = self.close_quantity(intent.symbol, amount, ratio)
+                precision = self.market_data.precision(intent.symbol)
+                quantity = self.close_quantity(intent.symbol, amount, ratio, precision)
                 if quantity is None or quantity <= 0:
                     return None
                 return PreparedOrder(
@@ -2453,8 +3157,18 @@ class BinanceExecutor(TradeExecutor):
                     intent.price,
                     entry if entry > 0 else intent.position.entry_price,
                     ratio,
+                    close_account_entry=positive_number(entry)
+                    if intent.position.pending_cost
+                    else None,
+                    quantity_step=float(precision) if precision is not None else None,
                 )
             position = intent.position
+            if intent.kind == ActionKind.ADD and (
+                position.pending_cost is not None
+                or positive_number(intent.atr) is None
+                or positive_number(intent.price) is None
+            ):
+                return None
             precision = self.market_data.precision(intent.symbol)
             if (
                 precision is None
@@ -2465,20 +3179,39 @@ class BinanceExecutor(TradeExecutor):
             rows = await self.gateway.positions()
             symbol_positions = [p for p in rows if p.get("symbol") == intent.symbol]
             if intent.kind == ActionKind.OPEN and symbol_positions:
+                self.market_data.require_position_recovery(intent.symbol)
                 self.logger.error(
                     f"{intent.symbol} 账户已有持仓但本地无对应策略记录，拒绝重复开仓；需要恢复策略状态"
                 )
                 return None
-            if intent.kind == ActionKind.ADD and not any(
-                p.get("positionSide") == position.position_side.value
-                for p in symbol_positions
-            ):
+            if len(symbol_positions) > 1:
+                self.market_data.require_position_recovery(intent.symbol)
                 self.logger.warning(
-                    f"{intent.symbol} 已确认对应方向无持仓，取消加仓并清理本地旧记录"
+                    f"{intent.symbol} 存在双向仓位，取消加仓并等待账户核对"
                 )
-                return PreparedOrder(
-                    intent, 0, intent.price, position.entry_price, no_position=True
-                )
+                return None
+            if intent.kind == ActionKind.ADD:
+                if (
+                    not symbol_positions
+                    or symbol_positions[0]["positionSide"]
+                    != position.position_side.value
+                ):
+                    if symbol_positions:
+                        self.market_data.require_position_recovery(intent.symbol)
+                    self.logger.warning(
+                        f"{intent.symbol} 已确认对应方向无持仓，取消加仓并清理本地旧记录"
+                    )
+                    return PreparedOrder(
+                        intent, 0, intent.price, position.entry_price, no_position=True
+                    )
+                entry = positive_number(symbol_positions[0].get("entryPrice"))
+                if entry is None or not crosses_add_threshold(
+                    position.position_side, intent.price, entry, intent.atr
+                ):
+                    self.logger.warning(
+                        f"{intent.symbol} 最新账户均价无效或不满足加仓条件，取消加仓"
+                    )
+                    return None
             account, mark = await asyncio.gather(
                 self.gateway.account(),
                 self.gateway.call(
@@ -2547,6 +3280,7 @@ class BinanceExecutor(TradeExecutor):
                 leverage=leverage.get("leverage", self.leverage),
                 account_equity=equity,
                 notional=notional,
+                quantity_step=float(precision),
             )
         except Exception:
             self.logger.exception(f"{intent.symbol}交易准备失败")
@@ -2554,20 +3288,59 @@ class BinanceExecutor(TradeExecutor):
 
     @staticmethod
     def _response_result(order, response):
-        status = response.get("status")
-        executed = float(response.get("executedQty", 0) or 0)
-        if status == "FILLED" or (
-            status in ("CANCELED", "EXPIRED", "EXPIRED_IN_MATCH") and executed > 0
+        intent = order.intent
+        position = intent.position
+        side = (
+            position.close_side
+            if intent.kind == ActionKind.CLOSE
+            else position.open_side
+        )
+        expected = {
+            "clientOrderId": order.client_order_id,
+            "symbol": intent.symbol,
+            "positionSide": position.position_side.value,
+            "side": side.value,
+        }
+        if any(
+            key in response and response[key] != value
+            for key, value in expected.items()
         ):
+            return ExecutionResult(ExecutionStatus.UNKNOWN)
+        status = response.get("status")
+        raw_quantity = response.get("executedQty")
+        quantity = positive_number(raw_quantity)
+        if status in ("CANCELED", "EXPIRED", "EXPIRED_IN_MATCH") and quantity is None:
+            try:
+                if Decimal(str(raw_quantity)).is_zero():
+                    return ExecutionResult(ExecutionStatus.FAILED)
+            except InvalidOperation:
+                pass
+            return ExecutionResult(ExecutionStatus.UNKNOWN)
+        if status in ("FILLED", "CANCELED", "EXPIRED", "EXPIRED_IN_MATCH"):
+            fill = positive_number(response.get("avgPrice"))
+            if fill is None and quantity:
+                quote = positive_number(response.get("cumQuote"))
+                if quote:
+                    fill = positive_number(quote / quantity)
             return ExecutionResult(
                 ExecutionStatus.FILLED,
-                executed or order.quantity,
+                quantity or order.quantity,
                 order.price,
                 order.entry_price,
                 order.ratio,
                 response.get("origQty", order.quantity),
+                executed_quantity=quantity,
+                fill_price=fill,
+                exchange_order_id=positive_integer(response.get("orderId")),
+                exchange_update_ms=positive_integer(response.get("updateTime")),
+                fully_executed=(
+                    status == "FILLED"
+                    and quantity == order.quantity
+                    and positive_number(response.get("origQty", order.quantity))
+                    == order.quantity
+                ),
             )
-        if status in ("REJECTED", "CANCELED", "EXPIRED", "EXPIRED_IN_MATCH"):
+        if status == "REJECTED":
             return ExecutionResult(ExecutionStatus.FAILED)
         return ExecutionResult(ExecutionStatus.UNKNOWN)
 
@@ -2633,6 +3406,8 @@ class BinanceExecutor(TradeExecutor):
         client_id = order.client_order_id
         # 先消耗上次证据。查到订单、查询异常或佐证失败均从头累计。
         previous = self._missing_orders.pop(symbol, None)
+        if order.receipt is not None:
+            return order.receipt.result(order)
         try:
             response = await self.gateway.query_order(symbol, client_id)
             return self._response_result(order, response)
@@ -2663,25 +3438,23 @@ class BinanceExecutor(TradeExecutor):
                 f"{order.intent.symbol}成交后持仓查询失败，保留已确认的状态"
             )
             return result
-        return replace(
-            result,
-            remaining_quantity=latest[0],
-            average_price=latest[1] if latest[1] > 0 else None,
-        )
+        average = positive_number(latest[1])
+        if average is None and latest[0] == result.remaining_quantity:
+            return result
+        return replace(result, remaining_quantity=latest[0], average_price=average)
 
 
 class AshareExecutor(TradeExecutor):
-    SHARES_PER_ORDER = 100
 
     async def reconcile(self, order):
         # 旧版快照可能遗留虚拟 pending；没有外部订单，丢弃该动作后按最新行情重评。
         return ExecutionResult(ExecutionStatus.FAILED)
 
-    async def prepare(self, intent):
+    async def prepare(self, intent, *, on_holding=None):
         quantity = (
-            self.SHARES_PER_ORDER * (1 + intent.position.dca_count)
+            ASHARE_LOT_SIZE * (1 + intent.position.dca_count)
             if intent.kind == ActionKind.CLOSE
-            else self.SHARES_PER_ORDER
+            else ASHARE_LOT_SIZE
         )
         entry = (
             intent.position.entry_price
@@ -2694,13 +3467,13 @@ class AshareExecutor(TradeExecutor):
         intent = order.intent
         average = None
         if intent.kind == ActionKind.ADD:
-            shares = self.SHARES_PER_ORDER * (1 + intent.position.dca_count)
+            shares = ASHARE_LOT_SIZE * (1 + intent.position.dca_count)
             average = (
                 (
                     intent.position.entry_price * shares
-                    + order.price * self.SHARES_PER_ORDER
+                    + order.price * ASHARE_LOT_SIZE
                 )
-                / (shares + self.SHARES_PER_ORDER)
+                / (shares + ASHARE_LOT_SIZE)
                 if intent.position.entry_price > 0
                 else order.price
             )
@@ -2713,6 +3486,8 @@ class AshareExecutor(TradeExecutor):
             order.quantity,
             average,
             0 if intent.kind == ActionKind.CLOSE else None,
+            executed_quantity=order.quantity,
+            fill_price=order.price,
         )
 
 
@@ -2724,7 +3499,6 @@ class MarketStrategy(ABC):
     WEEKDAYS = "*"
     DAILY_HOUR = 8
     DAILY_MINUTE = 0
-    SHARES_PER_ORDER = 100
 
     TAKE_PROFIT_ATR_FACTOR = 3.0
     STOP_LOSS_ATR_FACTOR = 1.0
@@ -2739,6 +3513,9 @@ class MarketStrategy(ABC):
 
     @abstractmethod
     def scan_candidates(self, state: StateSnapshot) -> tuple[str, ...]: ...
+
+    def recovery_candidates(self):
+        return ()
 
     async def prepare_instrument(self, symbol, state, context):
         return Decision()
@@ -2808,8 +3585,29 @@ class MarketStrategy(ABC):
         self, order, result, position: Position
     ) -> TradeNotification | None: ...
 
-    def record_symbol(self, symbol, position):
-        return symbol
+
+def _history_position(position: Position):
+    guard = position.guard
+    return {
+        "position_side": position.position_side.value,
+        "strategy": format_strategy_tags(position.strategy),
+        "open_date": position.date,
+        "entry_price": position.entry_price,
+        "take_profit": position.take_profit,
+        "stop_loss": position.stop_loss,
+        "stop_atr_sign": position.stop_atr_sign,
+        "tp_count": position.tp_count,
+        "dca_count": position.dca_count,
+        "pending_cost": position.pending_cost.model_dump()
+        if position.pending_cost
+        else None,
+        "oi_threshold": positive_number(guard.open_interest)
+        if isinstance(guard, OIStop)
+        else None,
+        "volume_threshold": positive_number(guard.volume)
+        if isinstance(guard, VolumeStop)
+        else None,
+    }
 
 
 class TradingEngine:
@@ -2819,18 +3617,12 @@ class TradingEngine:
     BATCH_SLOT_COUNT = 5
     MAX_CONCURRENT_REQUESTS = 8
 
-    def __init__(self, strategy, executor, state, notifications, records, http, logger):
+    def __init__(self, strategy, executor, state, notifications, http, logger):
         self.strategy, self.executor, self.state = strategy, executor, state
-        self.notifications, self.records, self.http, self.logger = (
-            notifications,
-            records,
-            http,
-            logger,
-        )
+        self.notifications, self.http, self.logger = notifications, http, logger
         self.cache = ScanCache()
         self._cycle_lock = asyncio.Lock()
         self._semaphore = asyncio.Semaphore(self.MAX_CONCURRENT_REQUESTS)
-        self._committed_orders = set()
 
     def initialize(self):
         self.state.load()
@@ -2838,8 +3630,11 @@ class TradingEngine:
 
     async def close(self):
         async with self._cycle_lock:
-            await self.strategy.data.close()
-            await self.http.close()
+            try:
+                await self.strategy.data.close()
+                await self.http.close()
+            finally:
+                await self.state.history.flush()
 
     async def run_market_cycle(self, now=None):
         async with self._cycle_lock:
@@ -2855,9 +3650,10 @@ class TradingEngine:
             except Exception:
                 self.logger.exception("扫描失败")
             finally:
-                await self.records.flush_pending_records()
+                await self.state.history.flush()
 
     async def _scan(self, now, deadline=None):
+        self.state.retry_snapshot()
         context, patch = await self.strategy.prepare_cycle(now, self.state.snapshot())
         self.state.apply(patch)
         if context is None:
@@ -2875,7 +3671,13 @@ class TradingEngine:
             else self.cache.snapshot[slot :: self.BATCH_SLOT_COUNT]
         )
         pending = self.state.pending_symbols()
-        symbols = dict.fromkeys((*candidates, *self.state.snapshot().positions))
+        symbols = dict.fromkeys(
+            (
+                *candidates,
+                *self.state.snapshot().positions,
+                *self.strategy.recovery_candidates(),
+            )
+        )
         for symbol in pending:
             symbols.pop(symbol, None)
             # 上轮未完成的行情也不能重新进入本轮补查任务。
@@ -2913,6 +3715,60 @@ class TradingEngine:
         if outcome in (ScanOutcome.PROCESSED, ScanOutcome.SKIPPED, ScanOutcome.PENDING):
             self.strategy.data.complete_slot_symbol(symbol)
         return outcome
+
+    def _capture_signal(
+        self, symbol, bars, context, held, inputs, *, reversal, confirmation, intent
+    ):
+        if inputs is None:
+            return None
+        signal = None
+        try:
+            tick = {
+                "signal_time": market_time(context.now).isoformat(),
+                "quote_ms": positive_integer(bars.quote_ms),
+                "high": bars.highs[-1],
+                "low": bars.lows[-1],
+                "volume": bars.volumes[-1],
+                "atr": inputs.atr if math.isfinite(inputs.atr) else None,
+            }
+            slow = {
+                "strategy_version": STRATEGY_VERSION,
+                "exit_only": inputs.exit_only,
+                "reversal": reversal,
+            }
+            if self.strategy.MARKET == "AUTOA":
+                slow["previous_volume"] = bars.volumes[-2]
+            else:
+                slow["recovered_oi_threshold"] = inputs.recovered_oi_threshold
+                for key, value in (
+                    ("oi_5m", inputs.oi_5m),
+                    ("oi_1h_peak", inputs.oi_1h_peak),
+                    ("reversal_oi_5m", confirmation.oi if confirmation else None),
+                    (
+                        "reversal_oi_1h_peak",
+                        confirmation.oi_1h_peak if confirmation else None,
+                    ),
+                ):
+                    slow[key] = vars(value) if isinstance(value, OIReading) else value
+            if intent is not None:
+                signal = OrderSignal(**tick, **slow, hl2=bars.midprice)
+            if held is not None:
+                self.state.history.enqueue_check(
+                    {
+                        **tick,
+                        "symbol": symbol,
+                        "position_id": held.position_id,
+                        "price": bars.price,
+                    },
+                    {
+                        **slow,
+                        **_history_position(held),
+                        "intent": intent.kind.value if intent is not None else None,
+                    },
+                )
+        except Exception:
+            self.logger.exception(f"{symbol}记录决策输入失败")
+        return signal
 
     async def process_instrument(self, symbol, context):
         diagnostic_scope = _BINANCE_REQUEST_SCOPE.set("other")
@@ -2961,44 +3817,76 @@ class TradingEngine:
                         raise
                     self.logger.exception(f"{symbol}观察维护失败，继续原持仓管理")
                 state = self.state.snapshot()
+                held = state.positions.get(symbol)
                 reversal = Decision()
-                if observation_ready and symbol in state.positions:
+                reversal_status = False if observation_ready else "unavailable"
+                if observation_ready and held is not None:
                     try:
                         reversal = await self.strategy.reversal_signal(
                             symbol, bars, state, context
                         )
                         self.state.apply(reversal.patch)
+                        reversal_status = (
+                            "unavailable"
+                            if reversal.confirmation is not None
+                            and reversal.confirmation.confirmed is None
+                            else reversal.intent is not None
+                        )
                     except Exception:
+                        reversal_status = "unavailable"
                         self.logger.exception(f"{symbol}反向信号确认失败，继续原持仓管理")
                         reversal = Decision()
                 if reversal.intent is not None:
-                    held = state.positions[symbol]
-                    close = TradeIntent(
+                    intent = TradeIntent(
                         ActionKind.CLOSE,
                         symbol,
                         held.model_copy(update={"close_reason": "反向信号"}),
                         bars.price,
                         reversal.intent.atr,
                     )
-                    closed = await self.execute_action(close, context)
-                    # 成功返回并不足以说明全平，部分成交与待确认订单不能继续反手。
+                    inputs = reversal.inputs
+                else:
+                    decision = await (
+                        self.strategy.manage_position(symbol, bars, state, context)
+                        if held is not None
+                        else self.strategy.evaluate_signal(symbol, bars, state, context)
+                    )
+                    self.state.apply(decision.patch)
+                    if held is None and decision.patch.positions:
+                        held = self.state.snapshot().positions.get(symbol)
+                        if held is not None:
+                            self.state.remember_recovery(symbol, held)
+                            if symbol in state.pending_holdings:
+                                # 已确认余仓，先用原保护检查退出；恢复当轮不能增加敞口。
+                                resumed = replace(state, positions={symbol: held})
+                                decision = await self.strategy.manage_position(
+                                    symbol, bars, resumed, context
+                                )
+                                self.state.apply(decision.patch)
+                    intent, inputs = decision.intent, decision.inputs
+                signal = self._capture_signal(
+                    symbol,
+                    bars,
+                    context,
+                    held,
+                    inputs,
+                    reversal=reversal_status,
+                    confirmation=reversal.confirmation,
+                    intent=intent,
+                )
+                if intent is None:
+                    return ScanOutcome.PROCESSED
+                executed = await self.execute_action(intent, context, signal=signal)
+                if self.state.pending_order(symbol) is not None:
+                    return ScanOutcome.PENDING
+                if (
+                    reversal.intent is not None
+                    and executed
+                    and symbol not in self.state.snapshot().positions
+                ):
+                    await self.execute_action(reversal.intent, context, signal=signal)
                     if self.state.pending_order(symbol) is not None:
                         return ScanOutcome.PENDING
-                    if closed and symbol not in self.state.snapshot().positions:
-                        await self.execute_action(reversal.intent, context)
-                        if self.state.pending_order(symbol) is not None:
-                            return ScanOutcome.PENDING
-                    return ScanOutcome.PROCESSED
-                decision = await (
-                    self.strategy.manage_position(symbol, bars, state, context)
-                    if symbol in state.positions
-                    else self.strategy.evaluate_signal(symbol, bars, state, context)
-                )
-                self.state.apply(decision.patch)
-                if decision.intent is not None:
-                    if not await self.execute_action(decision.intent, context):
-                        if self.state.pending_order(symbol) is not None:
-                            return ScanOutcome.PENDING
             return ScanOutcome.PROCESSED
         except InsufficientKlineHistory as error:
             self.logger.info(str(error))
@@ -3009,64 +3897,161 @@ class TradingEngine:
         finally:
             _BINANCE_REQUEST_SCOPE.reset(diagnostic_scope)
 
-    def _remove_position(self, intent, context):
+    def _remove_position(self, intent, context, *, confirmed_flat=False):
         observation = self.strategy.observation_after_close(
             intent, self.state.snapshot(), context.now
         )
         self.state.apply(
             StatePatch(
-                positions=((intent.symbol, None),),
+                positions=() if confirmed_flat else ((intent.symbol, None),),
                 observations=((intent.symbol, observation),),
+                confirmed_flat=(intent.symbol,) if confirmed_flat else (),
             )
         )
 
-    def _commit_fill(self, intent, result, position, execution_id=""):
-        if intent.kind == ActionKind.OPEN:
-            self.state.apply(
-                StatePatch(
-                    positions=((intent.symbol, intent.position),),
-                    observations=(
-                        (intent.symbol, self.strategy.observation_after_open(intent)),
-                    ),
-                )
+    def _commit_fill(self, order, result, context, confirmed_time, *, durable):
+        intent = order.intent
+        symbol, kind = intent.symbol, intent.kind
+        state = self.state.snapshot()
+        active = state.positions.get(symbol)
+        pending_holding = state.pending_holdings.get(symbol)
+        observation = state.observations.get(symbol)
+        different = (
+            active is not None and active.position_id != intent.position.position_id
+        )
+        detached = order.position_ended or different
+        remaining = result.remaining_quantity
+        flat = remaining == 0 or order.position_ended
+        if detached and remaining != 0:
+            result = replace(result, remaining_quantity=None, average_price=None)
+        position = intent.position
+        resized = (
+            not detached
+            and order.verified_holding is not None
+            and order.verified_holding.size_changed(remaining)
+        )
+        # 订单保留原始成本用于统计。当前仓位不能因补查退回发单时的旧成本。
+        if active is not None and not detached and not order.confirmed_trade:
+            position = active.model_copy(update={"close_reason": position.close_reason})
+        if kind == ActionKind.CLOSE:
+            if resized:
+                position = self.strategy.resume_holding(position, result.average_price)
+            elif position.pending_cost is not None:
+                entry = result.average_price
+                if entry is None and order.verified_holding is None:
+                    entry = order.close_account_entry
+                if entry is not None:
+                    position = self.strategy.with_account_entry(position, entry)
+        if kind == ActionKind.ADD:
+            position = self.strategy.position_after_add(
+                replace(intent, position=position), result
             )
-        elif intent.kind == ActionKind.ADD:
-            self.state.apply(
-                StatePatch(
-                    positions=(
-                        (
-                            intent.symbol,
-                            self.strategy.position_after_add(intent, result),
-                        ),
-                    )
-                )
+        elif kind == ActionKind.CLOSE and (
+            intent.take_profit_stage is not None
+            or (
+                intent.position.pending_cost is None
+                and position.pending_cost is None
+                and (result.ratio < 1 or result.remaining_quantity)
             )
-        elif intent.take_profit_stage is not None or result.ratio < 1:
-            self.state.apply(StatePatch(positions=((intent.symbol, position),)))
-        if intent.kind == ActionKind.CLOSE:
-            direction = 1 if intent.position.position_side == PositionSide.LONG else -1
-            gain = (result.price - result.entry_price) * direction
-            self.records.enqueue_close(
-                source=self.strategy.MARKET,
-                symbol=self.strategy.record_symbol(intent.symbol, intent.position),
-                position_side=intent.position.position_side.value,
-                entry_price=result.entry_price,
-                close_price=result.price,
-                close_amount=result.quantity,
-                realized_pnl=gain * result.quantity,
-                pnl_percent=gain / result.entry_price if result.entry_price else 0,
-                close_ratio=result.ratio,
-                strategy_tag=format_strategy_tags(intent.position.strategy),
-                close_reason=intent.position.close_reason,
-                long_short_ratio=intent.position.long_short_ratio,
-                basis_rate=intent.position.basis_rate,
-                execution_id=execution_id,
+        ):
+            position = self.strategy.position_after_take_profit(
+                replace(intent, position=position), result
             )
 
-    async def execute_action(self, intent, context):
+        after = active
+        clear_position = not different and flat
+        if detached:
+            if active is None and remaining != 0:
+                self.strategy.data.require_position_recovery(symbol)
+        elif kind == ActionKind.OPEN:
+            if not (active and order.confirmed_trade):
+                if order.verified_holding is not None:
+                    entry = order.verified_holding.entry_price
+                    position = position.model_copy(
+                        update={
+                            "entry_price": entry or position.entry_price,
+                            "pending_cost": PendingCost() if entry is None else None,
+                        }
+                    )
+                after = position
+                observation = self.strategy.observation_after_open(intent)
+        elif clear_position:
+            after = None
+        elif active is None and remaining is None and order.verified_holding is None:
+            # 仅有原订单不等于持仓对象。通过账户恢复当前成本，保留尚未结束的仓号。
+            self.strategy.data.require_position_recovery(symbol)
+        elif order.confirmed_trade and active is not None:
+            if resized:
+                after = self.strategy.resume_holding(active, result.average_price)
+            elif result.average_price is not None and (
+                kind == ActionKind.ADD or active.pending_cost
+            ):
+                after = self.strategy.with_account_entry(active, result.average_price)
+        elif active is None and durable:
+            after = self.strategy.resume_holding(position, result.average_price)
+        else:
+            after = position
+
+        if clear_position:
+            if kind == ActionKind.CLOSE and (
+                pending_holding is not None
+                or (not order.confirmed_trade and not order.verified_holding)
+            ):
+                observation = self.strategy.observation_after_close(
+                    intent, state, context.now
+                )
+            pending_holding = None
+        elif durable and not detached and kind != ActionKind.OPEN:
+            if remaining is not None or order.verified_holding is not None:
+                pending_holding = None
+            elif not order.confirmed_trade and (
+                after is None or kind == ActionKind.CLOSE
+            ):
+                pending_holding = PendingHolding(action=kind.value, position=position)
+        try:
+            trade = self._trade_event(order, result, position, confirmed_time)
+        except Exception:
+            self.logger.exception(f"{symbol}生成成交记录失败")
+            trade = None
+        self.state.commit_fill(
+            symbol,
+            after,
+            observation,
+            trade,
+            durable=durable,
+            clear_position=clear_position,
+            pending_holding=pending_holding,
+            verified_holding=VerifiedHolding(
+                quantity=remaining, entry_price=result.average_price
+            )
+            if durable and not detached and remaining is not None and remaining > 0
+            else None,
+        )
+        if durable and after is not None and not detached:
+            self.strategy.data.resolve_position_recovery(
+                symbol, matched_side=after.position_side.value
+            )
+        return position
+
+    async def execute_action(self, intent, context, *, signal=None):
         if self.state.pending_order(intent.symbol) is not None:
             return False
-        order = await self.executor.prepare(intent)
+        if intent.kind != ActionKind.CLOSE and not self.state.can_increase(
+            intent.symbol
+        ):
+            return False
+        if (
+            intent.kind == ActionKind.CLOSE
+            and self.state.pending_holding(intent.symbol) is not None
+        ):
+            order = await self.executor.prepare(
+                intent,
+                on_holding=lambda evidence: self.state.apply(
+                    StatePatch(verified_held=((intent.symbol, evidence),))
+                ),
+            )
+        else:
+            order = await self.executor.prepare(intent)
         if order is None:
             return False
         if (
@@ -3078,8 +4063,16 @@ class TradingEngine:
                 self.strategy.signal_message(intent),
                 channel=self.strategy.SIGNAL_CHANNEL,
             )
-        if self.executor.REQUIRES_ORDER_JOURNAL and not order.no_position:
-            order = replace(order, client_order_id="at-" + uuid4().hex)
+        durable = self.executor.REQUIRES_ORDER_JOURNAL and not order.no_position
+        order = replace(
+            order,
+            signal=signal
+            or OrderSignal(
+                signal_time=market_time(context.now), strategy_version=STRATEGY_VERSION
+            ),
+            client_order_id="at-" + uuid4().hex if durable else order.client_order_id,
+        )
+        if durable:
             try:
                 self.state.remember_order(order, durable=True)
             except Exception:
@@ -3096,6 +4089,66 @@ class TradingEngine:
                 raise
         return await self._finish_execution(order, result, context)
 
+    def _trade_event(self, order, result, position, confirmed_time):
+        intent = order.intent
+        simulated = self.strategy.MARKET == "AUTOA"
+        closing = intent.kind == ActionKind.CLOSE
+        close_status = None
+        if closing:
+            remaining = result.remaining_quantity
+            close_status = (
+                "unknown"
+                if remaining is None
+                else "full"
+                if remaining == 0
+                else "partial"
+            )
+        return {
+            "signal_time": None,
+            "strategy_version": None,
+            "quote_ms": None,
+            "hl2": None,
+            "atr": intent.atr,
+            **(
+                order.signal.model_dump(mode="json", exclude_unset=True)
+                if order.signal
+                else {}
+            ),
+            "market": self.strategy.MARKET,
+            "symbol": intent.symbol,
+            "name": position.name,
+            "position_id": position.position_id,
+            "execution_id": order.client_order_id or uuid4().hex,
+            "simulated": simulated,
+            "action": intent.kind.value,
+            "confirmed_time": confirmed_time,
+            "exchange_order_id": result.exchange_order_id,
+            "exchange_update_ms": result.exchange_update_ms,
+            "signal_price": intent.price,
+            "mark_price": None if simulated or closing else order.price,
+            "order_quantity": order.quantity,
+            "strategy_quantity": result.quantity,
+            "quantity_step": order.quantity_step,
+            "quantity": result.executed_quantity,
+            "fill_price": result.fill_price,
+            "average_price": result.average_price,
+            "remaining_quantity": result.remaining_quantity,
+            "close_status": close_status,
+            "close_reason": intent.position.close_reason if closing else None,
+            "requested_close_ratio": intent.ratio if closing else None,
+            "order_close_ratio": order.ratio if closing else None,
+            "close_entry_price": result.entry_price if closing else None,
+            "take_profit_stage": intent.take_profit_stage,
+            "long_short_ratio": position.long_short_ratio or None,
+            "basis_rate": position.basis_rate or None,
+            "before": (
+                None
+                if intent.kind == ActionKind.OPEN
+                else _history_position(intent.position)
+            ),
+            **_history_position(position),
+        }
+
     async def _finish_execution(self, order, result, context, *, notify=True):
         intent = order.intent
         durable = (
@@ -3105,64 +4158,46 @@ class TradingEngine:
         if result.status == ExecutionStatus.UNKNOWN:
             return False
         if result.status == ExecutionStatus.ABSENT:
-            # 不视作成交，也不触发策略平仓冷却。先落盘再清理本地旧仓。
+            # 查无原单本身不是成交，只有之前已确认的平仓需要结清冷却。
+            waiting = self.state.pending_holding(intent.symbol)
+            if (
+                waiting is not None
+                and waiting.action == "CLOSE"
+                and waiting.position.position_id == intent.position.position_id
+            ):
+                self._remove_position(intent, context, confirmed_flat=True)
             self.state.resolve_order(intent.symbol, durable=durable, clear_position=True)
             return False
         if result.status == ExecutionStatus.NO_POSITION:
-            self._remove_position(intent, context)
-            self.state.resolve_order(intent.symbol, durable=durable)
+            standalone = self.executor.REQUIRES_ORDER_JOURNAL and not durable
+            self._remove_position(intent, context, confirmed_flat=standalone)
+            if not standalone:
+                self.state.resolve_order(
+                    intent.symbol, durable=durable, clear_position=True
+                )
             return False
         if not result.filled:
             self.state.resolve_order(intent.symbol, durable=durable)
             return False
-        # 全平后不再有持仓可读；通知与剩余仓位共用本次成交快照。
-        position = intent.position
-        if intent.kind == ActionKind.CLOSE and (
-            intent.take_profit_stage is not None or result.ratio < 1
-        ):
-            position = self.strategy.position_after_take_profit(intent, result)
-        # 已确认成交先提交；随后查询或通知取消不能撤销它。
+        confirmed_time = (
+            order.receipt.confirmed_time if order.receipt else market_time()
+        )
         if (
-            not order.client_order_id
-            or order.client_order_id not in self._committed_orders
+            durable
+            and intent.kind != ActionKind.OPEN
+            and not order.receipt
+            and not order.confirmed_trade
         ):
-            self._commit_fill(intent, result, position, order.client_order_id)
-            if order.client_order_id:
-                self._committed_orders.add(order.client_order_id)
-        if result.remaining_quantity == 0 and intent.kind == ActionKind.CLOSE:
-            self._remove_position(intent, context)
+            self.state.record_receipt(order, result, confirmed_time)
         try:
             result = await self.executor.complete_result(order, result)
-            if intent.kind == ActionKind.ADD and result.average_price is not None:
-                self.state.apply(
-                    StatePatch(
-                        positions=(
-                            (
-                                intent.symbol,
-                                self.strategy.position_after_add(intent, result),
-                            ),
-                        )
-                    )
-                )
-            if intent.kind == ActionKind.CLOSE:
-                if result.remaining_quantity == 0:
-                    if intent.symbol in self.state.snapshot().positions:
-                        self._remove_position(intent, context)
-                elif (
-                    result.ratio >= 1
-                    and result.remaining_quantity is not None
-                    and intent.take_profit_stage is None
-                ):
-                    position = self.strategy.position_after_take_profit(intent, result)
-                    self.state.apply(StatePatch(positions=((intent.symbol, position),)))
         finally:
-            # 成交后的补查取消也保留已确定状态；全量快照只在日报/退出保存。
-            self.state.resolve_order(intent.symbol, durable=durable)
-            self._committed_orders.discard(order.client_order_id)
+            # 余仓补查被取消或失败也必须提交已确认成交，不能据此反手。
+            position = self._commit_fill(
+                order, result, context, confirmed_time.isoformat(), durable=durable
+            )
         if not notify:
             return True
-        if intent.kind == ActionKind.ADD:
-            position = self.state.snapshot().positions.get(intent.symbol, intent.position)
         if intent.kind == ActionKind.OPEN and not self.strategy.SIGNAL_BEFORE_ORDER:
             await self.notifications.send(
                 self.strategy.signal_message(intent),
@@ -3171,6 +4206,8 @@ class TradingEngine:
         message = self.strategy.trade_message(order, result, position)
         if message:
             await self.notifications.send(message, channel="pushplus")
+        if durable and intent.kind == ActionKind.CLOSE:
+            return result.fully_executed and result.remaining_quantity == 0
         return True
 
     async def push_daily_report(self, now=None):
@@ -3209,7 +4246,7 @@ class TradingEngine:
                     except Exception:
                         self.logger.exception("保存失败，保留旧文件")
             finally:
-                await self.records.flush_pending_records()
+                await self.state.history.flush()
 
 
 class AUTOBN(MarketStrategy):
@@ -3242,49 +4279,98 @@ class AUTOBN(MarketStrategy):
     OI_DELTA_LONG_RATIO_WEIGHT = 0.4
 
     async def prepare_cycle(self, now, state):
-        await self.data.bootstrap(now)
-        patch = self._positions_patch(self.data.positions_snapshot(now), state)
+        verify = (
+            bool(state.pending_holdings)
+            or any(held.pending_cost is not None for held in state.positions.values())
+            or any(symbol in state.positions for symbol in self.data.recovery_symbols())
+        )
+        await self.data.bootstrap(now, verify_positions=verify)
+        patch = self._positions_patch(self.data.positions_snapshot(now), state, now)
         return MarketContext(now), patch
 
-    def _positions_patch(self, rows, state):
-        if rows is None:
+    def _positions_patch(self, snapshot: AccountPositions | None, state, now):
+        if snapshot is None:
             return StatePatch()
-        actual = {(row["symbol"], row["positionSide"]): row for row in rows}
+        actual = {(row["symbol"], row["positionSide"]): row for row in snapshot.rows}
         changes = []
-        for symbol, held in state.positions.items():
-            row = actual.get((symbol, held.position_side.value))
-            if row is None:
-                changes.append((symbol, None))
-                continue
-            entry = float(row.get("entryPrice", 0) or 0)
-            if entry > 0 and entry != held.entry_price:
-                changes.append((symbol, held.model_copy(update={"entry_price": entry})))
-        pending_recovery = set()
-        for symbol, side in actual:
+        observations = []
+        confirmed_flat = []
+        verified_held = []
+        sides = {symbol: side for symbol, side in state.recovery_ids}
+        sides.update(state.pending_sides)
+        sides.update(
+            (symbol, check.position.position_side)
+            for symbol, check in state.pending_holdings.items()
+        )
+        sides.update(
+            (symbol, held.position_side) for symbol, held in state.positions.items()
+        )
+        restored = {}
+        for symbol, side in sides.items():
             held = state.positions.get(symbol)
+            waiting = state.pending_holdings.get(symbol)
+            row = actual.get((symbol, side.value))
+            if row is None:
+                if snapshot.verified(symbol):
+                    confirmed_flat.append(symbol)
+                    if waiting is not None and waiting.action == "CLOSE":
+                        obs = self._after_flat(
+                            state.observations.get(symbol), waiting.position, now
+                        )
+                        observations.append((symbol, obs))
+                continue
+            entry = positive_number(row.get("entryPrice"))
+            if (
+                waiting is not None
+                or symbol in state.pending_sides
+                or (
+                    held is not None
+                    and held.pending_cost is not None
+                    and entry is not None
+                )
+            ):
+                verified_held.append((symbol, VerifiedHolding.from_row(row)))
+            if held is None and waiting is not None:
+                restored[symbol] = self.resume_holding(waiting.position, entry)
+                changes.append((symbol, restored[symbol]))
+            elif (
+                held is not None
+                and entry is not None
+                and (held.pending_cost is not None or entry != held.entry_price)
+            ):
+                changes.append((symbol, self.with_account_entry(held, entry)))
+        pending_recovery = {}
+        for symbol, side in actual:
+            held = restored.get(symbol) or state.positions.get(symbol)
             if held is None or held.position_side.value != side:
-                pending_recovery.add(symbol)
-                self.data.require_position_recovery(symbol)
-                self.data.logger.warning(
-                    f"{symbol} {side} 缺少本地策略记录，进入N恢复流程"
+                pending_recovery[symbol] = (
+                    side if symbol not in pending_recovery else None
                 )
-        for symbol in self.data.recovery_symbols():
-            if symbol not in pending_recovery:
-                self.data.resolve_position_recovery(symbol)
-        return StatePatch(positions=tuple(changes))
-
-    def scan_candidates(self, state):
-        return tuple(
-            dict.fromkeys(
-                (
-                    *self.data.universe(),
-                    *self.data.recovery_symbols(),
-                )
+        for symbol, side in pending_recovery.items():
+            self.data.require_position_recovery(symbol, side)
+            self.data.logger.warning(
+                f"{symbol} 账户仓位缺少本地策略记录，进入N恢复流程"
             )
+        for symbol in self.data.recovery_symbols():
+            if symbol not in pending_recovery and snapshot.verified(symbol):
+                self.data.resolve_position_recovery(symbol)
+        return StatePatch(
+            positions=tuple(changes),
+            observations=tuple(observations),
+            confirmed_flat=tuple(confirmed_flat),
+            verified_held=tuple(verified_held),
         )
 
+    def scan_candidates(self, state):
+        return self.data.universe()
+
+    def recovery_candidates(self):
+        return self.data.recovery_symbols()
+
     async def prepare_instrument(self, symbol, state, context):
-        if symbol not in state.positions and symbol in self.data.recovery_symbols():
+        if symbol not in state.positions and (
+            symbol in state.pending_holdings or symbol in self.data.recovery_symbols()
+        ):
             return Decision()
         obs = state.observations.get(symbol)
         if symbol not in state.positions and obs:
@@ -3302,11 +4388,14 @@ class AUTOBN(MarketStrategy):
 
     async def refresh_universe(self, now, state):
         refreshed = await self.data.refresh(now)
-        patch = self._positions_patch(self.data.positions_snapshot(now), state)
+        patch = self._positions_patch(self.data.positions_snapshot(now), state, now)
         return refreshed, patch
 
     async def build_daily_report(self, now, state):
-        rows = await self.data.account_positions(now)
+        snapshot = await self.data.account_positions(now)
+        if snapshot.unverified:
+            raise ValueError("币安账户持仓未完整核实，暂不发布日报")
+        rows = snapshot.rows
         account = await self.data.gateway.account()
         positions = []
         for row in rows:
@@ -3324,7 +4413,8 @@ class AUTOBN(MarketStrategy):
                     name=row["symbol"],
                     strategy=format_strategy_tags(held.strategy),
                     direction=row.get("positionSide") or "LONG",
-                    entry_price=float(row.get("entryPrice", 0)),
+                    entry_price=positive_number(row.get("entryPrice"))
+                    or held.entry_price,
                     notional=notional,
                     unrealized_pnl=pnl,
                     profit_rate=pnl / notional,
@@ -3343,10 +4433,19 @@ class AUTOBN(MarketStrategy):
             return await self._recover_unregistered_position(
                 symbol, bars, state, context
             )
+        if symbol in state.pending_holdings:
+            return Decision()
         return await self._entry_signal(symbol, bars, state, context)
 
+    def _exit_only(self, symbol, state):
+        return (
+            state.positions[symbol].pending_cost is not None
+            or symbol in state.pending_holdings
+            or symbol in self.data.recovery_symbols()
+        )
+
     async def reversal_signal(self, symbol, bars, state, context):
-        if symbol in self.data.recovery_symbols():
+        if self._exit_only(symbol, state):
             return Decision()
         obs = state.observations.get(symbol)
         held = state.positions[symbol]
@@ -3366,14 +4465,13 @@ class AUTOBN(MarketStrategy):
         ):
             return Decision()
         side = PositionSide.LONG if is_long else PositionSide.SHORT
-        passed, ratio, threshold = await self.check_side(
-            symbol, side.value, context.now
-        )
-        if not passed:
-            return Decision()
+        confirmation = await self.check_side(symbol, side.value, context.now)
+        if not confirmation.confirmed:
+            return Decision(confirmation=confirmation)
+        ratio, threshold = confirmation.ratio, confirmation.threshold
         atr = self.calculate_atr(bars)
         if not math.isfinite(atr) or atr <= 0:
-            return Decision()
+            return Decision(confirmation=confirmation)
         direction = 1 if is_long else -1
         target, stop, sign = self.initial_rails(bars, direction, atr)
         basis = await self.data.basis_rate(symbol)
@@ -3414,13 +4512,18 @@ class AUTOBN(MarketStrategy):
                 atr,
                 observation=obs,
                 signal_return=atr * self.TAKE_PROFIT_ATR_FACTOR / bars.price,
-            )
+            ),
+            inputs=DecisionInputs(
+                atr, oi_5m=confirmation.oi, oi_1h_peak=confirmation.oi_1h_peak
+            ),
+            confirmation=confirmation,
         )
 
     async def manage_position(self, symbol, bars, state, context):
         held = state.positions[symbol]
         is_long = held.position_side == PositionSide.LONG
         price, atr = bars.price, self.calculate_atr(bars)
+        inputs = DecisionInputs(atr, exit_only=self._exit_only(symbol, state))
         direction = 1 if is_long else -1
         # 旧仓缺少开仓行情，不能按当前价格重新判断是否突破。
         sign = held.stop_atr_sign or -direction
@@ -3459,13 +4562,18 @@ class AUTOBN(MarketStrategy):
                 values = [float(row["sumOpenInterest"]) for row in history]
                 if any(not math.isfinite(value) or value <= 0 for value in values):
                     raise ValueError("止盈后OI保护的小时数据无效")
-                threshold = max(held.guard.open_interest, max(values) * 0.9)
+                peak = max(values)
+                inputs = replace(
+                    inputs, oi_1h_peak=OIReading.from_row(peak, history[-1])
+                )
+                threshold = max(held.guard.open_interest, peak * 0.9)
                 if threshold > held.guard.open_interest:
                     held = held.model_copy(
                         update={"guard": OIStop(open_interest=threshold)}
                     )
                     patch = StatePatch(positions=((symbol, held),))
             except Exception as error:
+                inputs = replace(inputs, oi_1h_peak="unavailable")
                 self.data.logger.warning(
                     f"{symbol} 止盈后OI保护更新失败，保留原阈值继续退出检查:{error}"
                 )
@@ -3477,7 +4585,9 @@ class AUTOBN(MarketStrategy):
         else:
             tp = price >= held.take_profit if is_long else price <= held.take_profit
             first = False
-            if held.tp_count < 1:
+            if held.tp_count < 1 and held.pending_cost is not None:
+                first = tp
+            elif held.tp_count < 1:
                 first_distance = self._first_take_profit_target(
                     held.entry_price,
                     (held.take_profit - held.entry_price) * direction,
@@ -3499,11 +4609,13 @@ class AUTOBN(MarketStrategy):
                 try:
                     latest = await self._stop_oi(symbol, require_current=True)
                 except Exception as error:
+                    inputs = replace(inputs, oi_5m="unavailable")
                     self.data.logger.warning(
                         f"{symbol} 5m OI不可用，跳过本轮OI止损判断:{type(error).__name__}"
                     )
                 else:
-                    if latest <= held.guard.open_interest:
+                    inputs = replace(inputs, oi_5m=latest)
+                    if latest.value <= held.guard.open_interest:
                         reason = "OI止损"
         if reason:
             return Decision(
@@ -3517,22 +4629,25 @@ class AUTOBN(MarketStrategy):
                     ratio,
                     stage,
                 ),
+                inputs=inputs,
             )
-        if symbol in self.data.recovery_symbols():
-            self.data.logger.error(
-                f"{symbol} 存在未解决的账户方向冲突，仅保留退出检查，暂停加仓"
-            )
-            return Decision(patch)
-        if is_long and not (
+        if is_long and symbol not in self.data.recovery_symbols() and not (
             isinstance(held.guard, OIStop)
             and math.isfinite(held.guard.open_interest)
             and held.guard.open_interest > 0
         ):
+            latest = None
             try:
-                latest, threshold = await self._recovery_oi_threshold(
-                    symbol, context.now, require_current=True
+                latest = await self._stop_oi(symbol, require_current=True)
+                threshold = await self._recovery_oi_threshold(
+                    symbol, context.now, latest
                 )
             except Exception as error:
+                inputs = replace(
+                    inputs,
+                    oi_5m=latest or "unavailable",
+                    recovered_oi_threshold="unavailable",
+                )
                 self.data.logger.warning(
                     f"{symbol} OI止损阈值恢复失败，跳过本轮OI止损判断:{type(error).__name__}"
                 )
@@ -3544,7 +4659,8 @@ class AUTOBN(MarketStrategy):
                 self.data.logger.warning(
                     f"{symbol} 缺失OI止损阈值已按当前数据恢复:{threshold}，不是历史开仓阈值"
                 )
-                if latest <= threshold:
+                inputs = replace(inputs, oi_5m=latest, recovered_oi_threshold=threshold)
+                if latest.value <= threshold:
                     return Decision(
                         patch,
                         TradeIntent(
@@ -3554,14 +4670,16 @@ class AUTOBN(MarketStrategy):
                             price,
                             atr,
                         ),
+                        inputs=inputs,
                     )
-        if (
-            price < held.entry_price - atr
-            if is_long
-            else price > held.entry_price + atr
-        ):
+        if inputs.exit_only:
+            self.data.logger.warning(f"{symbol} 账户仓位或均价待核实，仅保留退出检查")
+            return Decision(patch, inputs=inputs)
+        if crosses_add_threshold(held.position_side, price, held.entry_price, atr):
             return Decision(
-                patch, TradeIntent(ActionKind.ADD, symbol, held, price, atr)
+                patch,
+                TradeIntent(ActionKind.ADD, symbol, held, price, atr),
+                inputs=inputs,
             )
         gap = (held.take_profit - held.entry_price) * direction
         decay = gap * self.STOP_LOSS_DECAY_PER_MINUTE * (1 + held.tp_count)
@@ -3577,7 +4695,7 @@ class AUTOBN(MarketStrategy):
             else min(max(candidates), held.entry_price)
         )
         held = held.model_copy(update={"take_profit": target})
-        return Decision(StatePatch(positions=((symbol, held),)))
+        return Decision(StatePatch(positions=((symbol, held),)), inputs=inputs)
 
     @staticmethod
     def _inherit_same_side_cooldown(new, previous):
@@ -3647,10 +4765,19 @@ class AUTOBN(MarketStrategy):
         )
 
     def observation_after_close(self, intent, state, now):
-        obs = state.observations.get(intent.symbol)
-        if obs is None or obs.side != intent.position.open_side:
+        return self._after_flat(
+            state.observations.get(intent.symbol), intent.position, now
+        )
+
+    def _after_flat(self, obs, position, now):
+        side = (
+            OrderSide.BUY
+            if position.position_side == PositionSide.LONG
+            else OrderSide.SELL
+        )
+        if obs is None or obs.side != side:
             return obs
-        if StrategyTag.BD in intent.position.strategy:
+        if StrategyTag.BD in position.strategy:
             return None
         return obs.model_copy(
             update={
@@ -3659,29 +4786,44 @@ class AUTOBN(MarketStrategy):
             }
         )
 
+    def resume_holding(self, held, entry):
+        if entry is not None:
+            return self.with_account_entry(held, entry)
+        return held.awaiting_cost()
+
+    def with_account_entry(self, held, entry):
+        pending = held.pending_cost
+        held = held.model_copy(update={"entry_price": entry, "pending_cost": None})
+        if pending is None:
+            return held
+        if pending.add_atr is not None:
+            distance = pending.add_atr * self.DCA_TP_ATR_RATIO**held.dca_count
+            target = (
+                min(held.take_profit, entry + distance)
+                if held.position_side == PositionSide.LONG
+                else max(held.take_profit, entry - distance)
+            )
+            return held.model_copy(update={"take_profit": target})
+        if pending.first_profit_price is not None:
+            stop = self._tightened_stop(
+                held, pending.first_profit_price, None, protect=True
+            )
+            return held.model_copy(update={"stop_loss": stop})
+        return held
+
     def position_after_add(self, intent, result):
-        held = intent.position
-        average = (
-            result.average_price
-            if result.average_price is not None
-            else held.entry_price
+        pending = (
+            None if result.remaining_quantity == 0 else PendingCost(add_atr=intent.atr)
         )
-        direction = 1 if held.position_side == PositionSide.LONG else -1
-        target = average + direction * intent.atr * self.DCA_TP_ATR_RATIO ** (
-            held.dca_count + 1
-        )
-        target = (
-            min(held.take_profit, target)
-            if direction == 1
-            else max(held.take_profit, target)
-        )
-        return held.model_copy(
+        held = intent.position.model_copy(
             update={
-                "entry_price": average,
-                "strategy": (*held.strategy, StrategyTag.DCA),
-                "take_profit": target,
+                "strategy": (*intent.position.strategy, StrategyTag.DCA),
+                "pending_cost": pending,
             }
         )
+        if result.average_price is None:
+            return held
+        return self.with_account_entry(held, result.average_price)
 
     def position_after_take_profit(self, intent, result):
         held = intent.position
@@ -3697,10 +4839,17 @@ class AUTOBN(MarketStrategy):
             )
             if candidate > 0 and boundary > 0:
                 target = candidate
+        pending = held.pending_cost
         if held.tp_count == 0 and intent.take_profit_stage is not None:
-            stop = self._tightened_stop(held, intent.price, None, protect=True)
+            if pending is None:
+                stop = self._tightened_stop(held, intent.price, None, protect=True)
+            else:
+                pending = PendingCost(first_profit_price=intent.price)
+        elif pending is not None and intent.take_profit_stage is not None:
+            pending = pending.model_copy(update={"add_atr": None})
         return held.model_copy(
             update={
+                "pending_cost": pending,
                 "take_profit": target,
                 "stop_loss": stop,
                 "tp_count": held.tp_count + (intent.take_profit_stage is not None),
@@ -3741,58 +4890,59 @@ class AUTOBN(MarketStrategy):
         )
         return format_trade_notification("AUTOBN", "开仓", intent.symbol, msg)
 
-    async def check_side(
-        self,
-        symbol,
-        positionSide,
-        dtn: datetime = None,
-    ):
-        """
-        检查增仓信号，判断是否适合开仓
-        """
+    async def check_side(self, symbol, positionSide, dtn) -> EntryConfirmation:
+        check = EntryConfirmation(None, oi="unavailable")
         try:
             if positionSide == PositionSide.SHORT.value:
-                realtime_oi, completed_oi = await self.data.bd_oi_windows(symbol, dtn)
-                if realtime_oi is None:
-                    return False, None, None
-                oi_5m_last = realtime_oi[-1]
-                oi_peak = max(completed_oi)
-                passed = oi_5m_last <= oi_peak * (1 - self.BD_OI_DRAWDOWN_RATIO)
-                return (True, None, None) if passed else (False, None, None)
+                latest, completed = await self.data.bd_oi_windows(symbol, dtn)
+                if latest is None:
+                    return check
+                passed = latest.value <= max(completed) * (
+                    1 - self.BD_OI_DRAWDOWN_RATIO
+                )
+                return EntryConfirmation(passed, oi=latest)
 
             if positionSide != PositionSide.LONG.value:
-                return False, None, None
+                return EntryConfirmation(False)
             oi_5m = await self.data.oi_5m(symbol)
             if not oi_5m:
-                return False, None, None
+                return check
             current_oi = float(oi_5m[-1]["sumOpenInterest"])
             if not math.isfinite(current_oi) or current_oi <= 0:
-                return False, None, None
+                return replace(check, confirmed=False)
+            check = EntryConfirmation(
+                None,
+                oi=OIReading.from_row(current_oi, oi_5m[-1]),
+                oi_1h_peak="unavailable",
+            )
             oi_1h = await self.data.oi_history(symbol, dtn, "1h")
             if not oi_1h:
-                return False, None, None
+                return check
             end = len(oi_1h) - self.LONG_OI_CHEB_EXCLUDE_RECENT_COUNT
             if end < self.MIN_CHEB_SAMPLE_SIZE:
-                return False, None, None
+                return check
             values = [float(item["sumOpenInterest"]) for item in oi_1h]
-            if not current_oi >= max(values):
-                return False, None, None
+            peak = max(values)
+            if math.isfinite(peak):
+                check = replace(check, oi_1h_peak=OIReading.from_row(peak, oi_1h[-1]))
+            if not current_oi >= peak:
+                return replace(check, confirmed=False)
             sample = values[:end]
             chebyshev = sample_probability(sample, current_oi)
             if not chebyshev["chebyshev_upper_bound"] < self.CHEBYSHEV_EXTREME_THRESHOLD:
-                return False, None, None
+                return replace(check, confirmed=False)
 
             # 两个小时序列独立刷新，必须按样本末点时间戳配对。
             lsr_1h = await self.data.lsr_1h(symbol, dtn)
             if not lsr_1h:
-                return False, None, None
+                return check
             timestamp = int(oi_1h[end - 1]["timestamp"])
             reference = next(
                 (row for row in reversed(lsr_1h) if int(row["timestamp"]) == timestamp),
                 None,
             )
             if reference is None:
-                return False, None, None
+                return check
 
             def _extract_long_ratio(item):
                 long_account = item.get("longAccount")
@@ -3806,12 +4956,19 @@ class AUTOBN(MarketStrategy):
                 + (current_oi - sample[-1]) * self.OI_DELTA_LONG_RATIO_WEIGHT
             ) / current_oi
             lsr_5m = await self.data.lsr_5m(symbol)
-            if not lsr_5m or blend < _extract_long_ratio(lsr_5m[0]):
-                return False, None, None
-            return True, float(lsr_5m[0]["longShortRatio"]), self._oi_stop_threshold(chebyshev)
+            if not lsr_5m:
+                return check
+            if blend < _extract_long_ratio(lsr_5m[0]):
+                return replace(check, confirmed=False)
+            return replace(
+                check,
+                confirmed=True,
+                ratio=float(lsr_5m[0]["longShortRatio"]),
+                threshold=self._oi_stop_threshold(chebyshev),
+            )
         except Exception:
             self.data.logger.exception("检查增仓信号时发生错误")
-            return False, None, None
+            return check
 
     def _oi_stop_threshold(self, statistics):
         threshold = (
@@ -3832,10 +4989,9 @@ class AUTOBN(MarketStrategy):
         latest = float(raw)
         if not 0 < latest < math.inf:
             raise ValueError("5m OI必须为有限正数")
-        return latest
+        return OIReading.from_row(latest, rows[-1])
 
-    async def _recovery_oi_threshold(self, symbol, now, *, require_current=False):
-        latest = await self._stop_oi(symbol, require_current=require_current)
+    async def _recovery_oi_threshold(self, symbol, now, latest: OIReading):
         history = await self.data.oi_history(symbol, now, "1h")
         if not history or len(history) < self.OI_QUERY_LIMIT:
             raise ValueError("恢复OI阈值所需数据不足")
@@ -3843,15 +4999,46 @@ class AUTOBN(MarketStrategy):
         if any(not math.isfinite(value) or value <= 0 for value in values):
             raise ValueError("恢复OI阈值的数据无效")
         sample = values[: -self.LONG_OI_CHEB_EXCLUDE_RECENT_COUNT]
-        return latest, self._oi_stop_threshold(
-            sample_probability(sample, latest)
-        )
+        return self._oi_stop_threshold(sample_probability(sample, latest.value))
 
     async def _recover_unregistered_position(self, symbol, bars, state, context):
+        patch = StatePatch()
         try:
             rows = await self.data.gateway.positions(symbol)
+            waiting = state.pending_holdings.get(symbol)
+            if waiting is not None:
+                previous = waiting.position
+                matching = next(
+                    (
+                        row
+                        for row in rows
+                        if row["positionSide"] == previous.position_side.value
+                    ),
+                    None,
+                )
+                if matching is None:
+                    if not rows:
+                        self.data.resolve_position_recovery(symbol)
+                    obs = state.observations.get(symbol)
+                    if waiting.action == "CLOSE":
+                        obs = self._after_flat(obs, previous, context.now)
+                    return Decision(
+                        StatePatch(
+                            observations=((symbol, obs),), confirmed_flat=(symbol,)
+                        )
+                    )
+                evidence = VerifiedHolding.from_row(matching)
+                held = self.resume_holding(previous, evidence.entry_price)
+                if len(rows) == 1 and evidence.entry_price is not None:
+                    self.data.resolve_position_recovery(symbol)
+                patch = StatePatch(
+                    positions=((symbol, held),), verified_held=((symbol, evidence),)
+                )
+                return Decision(patch)
             if not rows:
                 self.data.resolve_position_recovery(symbol)
+                if any(s == symbol for s, _ in state.recovery_ids):
+                    return Decision(StatePatch(confirmed_flat=(symbol,)))
                 return Decision()
             if (
                 len(rows) != 1
@@ -3861,17 +5048,18 @@ class AUTOBN(MarketStrategy):
                 raise ValueError("当前单币单仓模型无法无歧义恢复该账户仓位")
             row = rows[0]
             side = PositionSide(row["positionSide"])
-            entry = float(row["entryPrice"])
+            entry = positive_number(row.get("entryPrice")) or 0.0
             atr = self.calculate_atr(bars)
             direction = 1 if side == PositionSide.LONG else -1
             target, stop = self.calc_stop_profit_loss(bars.midprice, direction, atr, -direction)
             if not all(math.isfinite(x) and x > 0 for x in (entry, atr, target, stop)):
                 raise ValueError("恢复仓位的均价/ATR轨道无效")
-            latest, threshold = (
-                await self._recovery_oi_threshold(symbol, context.now)
-                if side == PositionSide.LONG
-                else (None, None)
-            )
+            latest = threshold = None
+            if side == PositionSide.LONG:
+                latest = await self._stop_oi(symbol, require_current=False)
+                threshold = await self._recovery_oi_threshold(
+                    symbol, context.now, latest
+                )
             held = Position(
                 take_profit=target,
                 stop_loss=stop,
@@ -3881,6 +5069,7 @@ class AUTOBN(MarketStrategy):
                 name=symbol,
                 date=int(context.now.strftime("%Y%m%d")),
                 strategy=(StrategyTag.N,),
+                position_id=state.recovery_ids.get((symbol, side)) or uuid4().hex,
                 guard=OIStop(open_interest=threshold)
                 if threshold is not None
                 else None,
@@ -3890,7 +5079,7 @@ class AUTOBN(MarketStrategy):
             self.data.logger.warning(
                 f"{symbol} 实际仓位已重建为N；使用当前风控基准，未知历史DCA/止盈次数不回填"
             )
-            if latest is not None and latest <= threshold:
+            if latest is not None and latest.value <= threshold:
                 return Decision(
                     patch,
                     TradeIntent(
@@ -3900,13 +5089,16 @@ class AUTOBN(MarketStrategy):
                         bars.price,
                         atr,
                     ),
+                    inputs=DecisionInputs(
+                        atr, oi_5m=latest, recovered_oi_threshold=threshold
+                    ),
                 )
             return Decision(patch)
         except Exception as error:
             self.data.logger.error(
                 f"{symbol} N持仓恢复失败，禁止新开仓并待下轮重试:{error}"
             )
-            return Decision()
+            return Decision(patch)
 
     async def _evaluate_bd_observation(
         self,
@@ -3940,10 +5132,11 @@ class AUTOBN(MarketStrategy):
             return False, False
         self.data.gateway.diagnostics.note("prefilter", "bd", "", "passed")
 
-        oi_window, _ = await self.data.bd_oi_windows(symbol, dtn)
-        if oi_window is None or len(oi_window) < self.OI_QUERY_LIMIT:
+        latest, completed = await self.data.bd_oi_windows(symbol, dtn)
+        if latest is None or len(completed) + 1 < self.OI_QUERY_LIMIT:
             return False, False
 
+        oi_window = (*completed, latest.value)
         oi_baseline = oi_window[: -self.BD_OI_LOOKBACK_COUNT]
         oi_old = oi_window[-self.BD_OI_LOOKBACK_COUNT : -self.BD_OI_RECENT_COUNT]
         oi_old_peak = max(oi_old)
@@ -3963,7 +5156,11 @@ class AUTOBN(MarketStrategy):
         stop = held.stop_loss
         if rail is not None:
             stop = tighten(stop, rail) if stop > 0 else rail
-        if protect and (price > held.entry_price if is_long else price < held.entry_price):
+        if (
+            protect
+            and held.pending_cost is None
+            and (price > held.entry_price if is_long else price < held.entry_price)
+        ):
             midpoint = (held.entry_price + price) / 2
             stop = tighten(stop, midpoint) if stop > 0 else midpoint
         return stop
@@ -4166,6 +5363,7 @@ class AUTOA(MarketStrategy):
                 if bars.price > 0
                 else 0,
             ),
+            inputs=DecisionInputs(atr),
         )
 
     async def manage_position(self, symbol, bars, state, context):
@@ -4182,6 +5380,7 @@ class AUTOA(MarketStrategy):
             return Decision(patch)
         n = StrategyTag.N in held.strategy
         atr = self.calculate_atr(bars)
+        inputs = DecisionInputs(atr, exit_only=context.exit_only)
         if n or not math.isfinite(atr) or atr <= 0:
             target = bars.midprice + atr * self.TAKE_PROFIT_ATR_FACTOR
         else:
@@ -4218,7 +5417,9 @@ class AUTOA(MarketStrategy):
                     symbol,
                     held.model_copy(update={"close_reason": reason}),
                     bars.price,
+                    atr,
                 ),
+                inputs=inputs,
             )
         gap = held.take_profit - held.entry_price
         trigger = max(
@@ -4235,13 +5436,17 @@ class AUTOA(MarketStrategy):
                     symbol,
                     held.model_copy(update={"close_reason": "首次止盈"}),
                     bars.price,
+                    atr,
                 ),
+                inputs=inputs,
             )
         if context.exit_only:
-            return Decision(patch)
+            return Decision(patch, inputs=inputs)
         if atr > 0 and held.entry_price > 0 and bars.price < held.entry_price - atr:
             return Decision(
-                patch, TradeIntent(ActionKind.ADD, symbol, held, bars.price, atr)
+                patch,
+                TradeIntent(ActionKind.ADD, symbol, held, bars.price, atr),
+                inputs=inputs,
             )
         target = min(held.take_profit - gap * self.TAKE_PROFIT_DECAY, target)
         if held.dca_count:
@@ -4249,7 +5454,7 @@ class AUTOA(MarketStrategy):
                 target, held.entry_price + atr * self.DCA_TP_ATR_RATIO**held.dca_count
             )
         held = held.model_copy(update={"take_profit": max(target, held.entry_price)})
-        return Decision(replace(patch, positions=((symbol, held),)))
+        return Decision(replace(patch, positions=((symbol, held),)), inputs=inputs)
 
     async def refresh_universe(self, now, state):
         pool, context = await self.data.limit_up_pool(now)
@@ -4310,7 +5515,7 @@ class AUTOA(MarketStrategy):
                     )
                 )
                 continue
-            shares = self.SHARES_PER_ORDER * (1 + held.dca_count)
+            shares = ASHARE_LOT_SIZE * (1 + held.dca_count)
             notional = bar["close"] * shares
             cost = held.entry_price * shares
             total += notional
@@ -4368,9 +5573,6 @@ class AUTOA(MarketStrategy):
     def position_after_take_profit(self, intent, result):
         return intent.position
 
-    def record_symbol(self, symbol, position):
-        return f"{position.name} {symbol}"
-
     def signal_message(self, intent):
         held = intent.position
         return (
@@ -4402,7 +5604,7 @@ class AUTOA(MarketStrategy):
         return format_trade_notification(self.MARKET, "平仓", position.name, msg)
 
 
-def create_engine(market, *, state_file=None, records=None, gateway=None):
+def create_engine(market, *, state_file=None, gateway=None):
     logger = logging.getLogger(f"{market}.{time.monotonic_ns()}")
     logger.setLevel(logging.INFO)
     http = HttpSession()
@@ -4434,15 +5636,9 @@ def create_engine(market, *, state_file=None, records=None, gateway=None):
         executor,
         state,
         notifications,
-        records if records is not None else CloseRecordManager(),
         http,
         logger,
     )
-
-
-def handle_exit_signal(signum, _frame):
-    logging.getLogger("AutoTrade").info(f"退出信号:{signum}")
-    sys.exit(0)
 
 
 async def main():
@@ -4451,15 +5647,29 @@ async def main():
         level=logging.INFO,
         format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
     )
-    records = CloseRecordManager()
-    engines = (
-        create_engine("AUTOA", records=records),
-        create_engine("AUTOBN", records=records),
-    )
-    for engine in engines:
-        engine.initialize()
+    live = create_engine("AUTOBN")
+    live.initialize()
+    engines = [live]
+    try:
+        stock = create_engine("AUTOA")
+        stock.initialize()
+    except Exception:
+        logging.getLogger("AUTOA").exception(
+            "模拟市场初始化失败，本次暂停 AUTOA，保留原始文件"
+        )
+    else:
+        engines.append(stock)
+    shutdown = asyncio.Event()
+    loop = asyncio.get_running_loop()
+
+    def handle_exit_signal(signum, _frame):
+        logging.getLogger("AutoTrade").info(f"退出信号:{signum}")
+        loop.call_soon_threadsafe(shutdown.set)
+
     signal.signal(signal.SIGINT, handle_exit_signal)
     signal.signal(signal.SIGTERM, handle_exit_signal)
+    histories = tuple(engine.state.history for engine in engines)
+    await asyncio.gather(*(history.flush() for history in histories))
     scheduler = AsyncIOScheduler(timezone="Asia/Shanghai")
     logging.getLogger("apscheduler").setLevel(logging.WARNING)
     for engine in engines:
@@ -4489,8 +5699,12 @@ async def main():
             name=f"{strategy.MARKET} 每日持仓",
         )
     scheduler.start()
+    stop_maintenance = asyncio.Event()
+    maintenance = asyncio.create_task(
+        HistoryMaintenance(histories).run(stop_maintenance)
+    )
     try:
-        await asyncio.Event().wait()
+        await shutdown.wait()
     finally:
         try:
             scheduler.shutdown(wait=False)
@@ -4499,7 +5713,8 @@ async def main():
         results = await asyncio.gather(
             *(e.close() for e in engines), return_exceptions=True
         )
-        await records.flush_pending_records()
+        stop_maintenance.set()
+        await maintenance
         for result in results:
             if isinstance(result, BaseException):
                 logging.getLogger("AutoTrade").error(f"退出清理失败:{result}")

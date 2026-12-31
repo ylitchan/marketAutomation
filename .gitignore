@@ -13,6 +13,8 @@ PRIVATE_*
 bn.json
 alert_all*.json
 *.orders.jsonl
+/logs/autobn/
+/logs/autoa/
 close_records.xlsx
 binance_requests.log*
 .backtest_cache/

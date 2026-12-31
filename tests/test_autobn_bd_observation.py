@@ -8,6 +8,9 @@ from unittest.mock import AsyncMock, Mock, patch
 import autoTrade_pm_refactored as trading
 
 SYMBOL = "BTCUSDT"
+ENTRY = trading.EntryConfirmation(
+    True, trading.OIReading(200), ratio=1.0, threshold=150.0
+)
 NOW = datetime.datetime(2026, 9, 17, 12, 0, tzinfo=datetime.UTC)
 OI_WINDOW = tuple(
     [1.0] * 21
@@ -75,8 +78,13 @@ class AUTOBNOIThresholdTests(unittest.IsolatedAsyncioTestCase):
                     self.data.oi_history.return_value = [
                         {"timestamp": i, "sumOpenInterest": 149 + i % 2} for i in range(30)
                     ]
-                with patch.object(trading, "sample_probability", wraps=trading.sample_probability) as stats:
-                    self.assertEqual(await self.strategy.check_side(SYMBOL, "LONG", NOW), (False, None, None))
+                with patch.object(
+                    trading, "sample_probability", wraps=trading.sample_probability
+                ) as stats:
+                    self.assertIs(
+                        (await self.strategy.check_side(SYMBOL, "LONG", NOW)).confirmed,
+                        False,
+                    )
                     self.assertEqual(stats.call_count, int(current == 150))
                 self.data.lsr_1h.assert_not_awaited()
                 self.data.lsr_5m.assert_not_awaited()
@@ -86,7 +94,9 @@ class AUTOBNOIThresholdTests(unittest.IsolatedAsyncioTestCase):
     async def test_missing_or_unpaired_hourly_ratio_skips_current_ratio(self):
         for rows in ([], [{"timestamp": 900, "longAccount": 0.5}]):
             self.data.lsr_1h.return_value = rows
-            self.assertEqual(await self.strategy.check_side(SYMBOL, "LONG", NOW), (False, None, None))
+            self.assertIsNone(
+                (await self.strategy.check_side(SYMBOL, "LONG", NOW)).confirmed
+            )
             self.data.lsr_5m.assert_not_awaited()
 
     async def test_long_entry_saves_chebyshev_threshold_below_90_percent(self):
@@ -111,17 +121,18 @@ class AUTOBNOIThresholdTests(unittest.IsolatedAsyncioTestCase):
                 self.data.oi_history.return_value = [
                     {"sumOpenInterest": value} for value in self.sample + [recent] * 6
                 ]
-                current, threshold = await self.strategy._recovery_oi_threshold(SYMBOL, NOW)
-                self.assertEqual(current, latest)
+                current = await self.strategy._stop_oi(SYMBOL, require_current=True)
+                threshold = await self.strategy._recovery_oi_threshold(SYMBOL, NOW, current)
+                self.assertEqual(current.value, latest)
                 self.assertAlmostEqual(threshold, self.expected)
 
     async def test_short_entry_keeps_90_percent_drawdown_without_guard(self):
         for current, passed in ((90.0, True), (90.1, False)):
             with self.subTest(current=current):
-                self.data.bd_oi_windows = AsyncMock(return_value=((current,), (100.0,)))
+                self.data.bd_oi_windows = AsyncMock(return_value=(trading.OIReading(current), (100.0,)))
                 self.assertEqual(
                     await self.strategy.check_side(SYMBOL, "SHORT", NOW),
-                    (passed, None, None),
+                    trading.EntryConfirmation(passed, trading.OIReading(current)),
                 )
         self.data.oi_history.assert_not_awaited()
         self.data.lsr_1h.assert_not_awaited()
@@ -135,7 +146,11 @@ class AUTOBNRailTests(unittest.IsolatedAsyncioTestCase):
         self.data.oi_5m = AsyncMock(return_value=[{"sumOpenInterest": 500}])
         self.data.oi_history = AsyncMock(return_value=None)
         self.strategy = trading.AUTOBN(self.data)
-        self.strategy.check_side = AsyncMock(return_value=(True, None, 100))
+        self.strategy.check_side = AsyncMock(
+            return_value=trading.EntryConfirmation(
+                True, trading.OIReading(200), threshold=100
+            )
+        )
         self.strategy.calculate_atr = Mock(return_value=10)
         self.context = trading.MarketContext(now=NOW)
 
@@ -231,7 +246,7 @@ class AUTOBNRailTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_account_recovery_uses_ordinary_rail(self):
         self.data.recovery_symbols.return_value = (SYMBOL,)
-        self.strategy._recovery_oi_threshold = AsyncMock(return_value=(200, 100))
+        self.strategy._recovery_oi_threshold = AsyncMock(return_value=100)
         for side, d in (("LONG", 1), ("SHORT", -1)):
             self.data.gateway.positions = AsyncMock(
                 return_value=[
@@ -593,7 +608,7 @@ class AUTOBNBDObservationTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.data = Mock()
         self.data.recovery_symbols.return_value = ()
-        self.data.bd_oi_windows = AsyncMock(return_value=(OI_WINDOW, OI_WINDOW[:-1]))
+        self.data.bd_oi_windows = AsyncMock(return_value=(trading.OIReading(OI_WINDOW[-1]), OI_WINDOW[:-1]))
         self.data.gateway.diagnostics.note = Mock()
         self.strategy = trading.AUTOBN(self.data)
         self.context = trading.MarketContext(now=NOW)
@@ -776,7 +791,7 @@ class AUTOBNCooldownEngineTests(unittest.IsolatedAsyncioTestCase):
         self.data.recovery_symbols.return_value = ()
         self.data.wait_ready = AsyncMock(return_value=True)
         self.data.fetch_bars = AsyncMock()
-        self.data.bd_oi_windows = AsyncMock(return_value=(OI_WINDOW, OI_WINDOW[:-1]))
+        self.data.bd_oi_windows = AsyncMock(return_value=(trading.OIReading(OI_WINDOW[-1]), OI_WINDOW[:-1]))
         self.data.oi_5m = AsyncMock(return_value=[{"sumOpenInterest": 200.0}])
         self.data.basis_rate = AsyncMock(return_value=0.0)
         self.strategy = trading.AUTOBN(self.data)
@@ -818,7 +833,6 @@ class AUTOBNCooldownEngineTests(unittest.IsolatedAsyncioTestCase):
             self.executor,
             self.state,
             notifications,
-            Mock(),
             Mock(),
             Mock(),
         )
@@ -875,10 +889,7 @@ class AUTOBNCooldownEngineTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(SYMBOL, snapshot.positions)
         self.executor.prepare.assert_not_awaited()
 
-        self.data.bd_oi_windows.return_value = (
-            OI_WINDOW[:-1] + (80.0,),
-            OI_WINDOW[:-1],
-        )
+        self.data.bd_oi_windows.return_value = (trading.OIReading(80), OI_WINDOW[:-1])
         snapshot = await self.scan(
             make_bars(close=99.0), NOW + datetime.timedelta(minutes=5)
         )
@@ -942,7 +953,7 @@ class AUTOBNCooldownEngineTests(unittest.IsolatedAsyncioTestCase):
     async def test_cooldown_expiry_allows_entry_confirmation(self):
         self.seed(self.cooling_bz(earliest_open_timestamp=NOW.timestamp()))
         with patch.object(
-            self.strategy, "check_side", new=AsyncMock(return_value=(True, 1.0, 150.0))
+            self.strategy, "check_side", new=AsyncMock(return_value=ENTRY)
         ) as check_side:
             snapshot = await self.scan(
                 make_bars(close=101.0, peak_index=10, last_volume=20.0)
@@ -976,8 +987,8 @@ class AUTOBNCooldownEngineTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(snapshot.observations[SYMBOL].strategy, (trading.StrategyTag.BD,))
         self.assertEqual(snapshot.positions[SYMBOL].position_side, trading.PositionSide.LONG)
 
-        self.data.bd_oi_windows.return_value = (OI_WINDOW[:-1] + (80.0,), OI_WINDOW[:-1])
-        with patch.object(self.strategy, "check_side", new=AsyncMock(return_value=(True, 1.0, 150.0))):
+        self.data.bd_oi_windows.return_value = (trading.OIReading(80), OI_WINDOW[:-1])
+        with patch.object(self.strategy, "check_side", new=AsyncMock(return_value=ENTRY)):
             snapshot = await self.scan(make_bars(close=99.0), NOW + datetime.timedelta(minutes=5))
         self.assertEqual(snapshot.positions[SYMBOL].position_side, trading.PositionSide.SHORT)
         self.assertIsNone(snapshot.observations[SYMBOL].earliest_open_timestamp)
@@ -1038,7 +1049,7 @@ class AUTOBNSameCycleEntryTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_new_bz_observation_opens_in_same_scan(self):
         bars = make_bars(close=101.0, peak_index=10, last_volume=20.0)
-        with patch.object(self.strategy, "check_side", new=AsyncMock(return_value=(True, 1.0, 150.0))) as check:
+        with patch.object(self.strategy, "check_side", new=AsyncMock(return_value=ENTRY)) as check:
             snapshot = await self.scan(bars)
         self.assertEqual(snapshot.positions[SYMBOL].position_side, trading.PositionSide.LONG)
         check.assert_awaited_once()
@@ -1056,7 +1067,7 @@ class AUTOBNSameCycleEntryTests(unittest.IsolatedAsyncioTestCase):
                 self.executor.prepare.reset_mock()
                 self.data.bd_oi_windows.reset_mock()
                 self.seed(observation, self.position(held_side))
-                with patch.object(self.strategy, "check_side", new=AsyncMock(return_value=(True, 1.0, 150.0))) as check, patch.object(
+                with patch.object(self.strategy, "check_side", new=AsyncMock(return_value=ENTRY)) as check, patch.object(
                     self.strategy, "maintain_observation", wraps=self.strategy.maintain_observation
                 ) as maintain:
                     snapshot = await self.scan(bars)
@@ -1099,9 +1110,15 @@ class AUTOBNSameCycleEntryTests(unittest.IsolatedAsyncioTestCase):
         check.assert_not_awaited()
 
     async def test_opposite_observation_without_full_signal_does_not_close(self):
-        self.seed(make_observation(timestamp=NOW.timestamp(), earliest_open_timestamp=None),
-                  self.position(trading.PositionSide.LONG))
-        with patch.object(self.strategy, "check_side", new=AsyncMock(return_value=(False, None, None))):
+        self.seed(
+            make_observation(timestamp=NOW.timestamp(), earliest_open_timestamp=None),
+            self.position(trading.PositionSide.LONG),
+        )
+        with patch.object(
+            self.strategy,
+            "check_side",
+            new=AsyncMock(return_value=trading.EntryConfirmation(False)),
+        ):
             snapshot = await self.scan(make_bars(close=99.0, peak_index=10))
         self.assertIn(SYMBOL, snapshot.positions)
         self.executor.submit.assert_not_awaited()
@@ -1118,7 +1135,7 @@ class AUTOBNSameCycleEntryTests(unittest.IsolatedAsyncioTestCase):
                 self.executor.submit.side_effect = None
                 self.seed(make_observation(timestamp=NOW.timestamp(), earliest_open_timestamp=None),
                           self.position(trading.PositionSide.LONG))
-                with patch.object(self.strategy, "check_side", new=AsyncMock(return_value=(True, 1.0, 150.0))):
+                with patch.object(self.strategy, "check_side", new=AsyncMock(return_value=ENTRY)):
                     await self.scan(make_bars(close=99.0, peak_index=10))
                 self.assertEqual(len(self.executor.submit.await_args_list), 1)
                 self.assertEqual(self.executor.submit.await_args.args[0].intent.kind, trading.ActionKind.CLOSE)
@@ -1132,7 +1149,7 @@ class AUTOBNSameCycleEntryTests(unittest.IsolatedAsyncioTestCase):
             make_bars(close=99.0, peak_index=10),
             highs=tuple([102.0] * 30), lows=tuple([98.0] * 30),
         )
-        with patch.object(self.strategy, "check_side", new=AsyncMock(return_value=(True, 1.0, 150.0))):
+        with patch.object(self.strategy, "check_side", new=AsyncMock(return_value=ENTRY)):
             outcome = await self.engine.process_instrument(SYMBOL, trading.MarketContext(now=NOW))
         self.assertEqual(outcome, trading.ScanOutcome.PENDING)
         self.assertEqual(len(self.executor.submit.await_args_list), 1)
@@ -1145,7 +1162,7 @@ class AUTOBNSameCycleEntryTests(unittest.IsolatedAsyncioTestCase):
         async def prepare(intent):
             return None if intent.kind == trading.ActionKind.OPEN else original_prepare(intent)
         self.executor.prepare.side_effect = prepare
-        with patch.object(self.strategy, "check_side", new=AsyncMock(return_value=(True, 1.0, 150.0))):
+        with patch.object(self.strategy, "check_side", new=AsyncMock(return_value=ENTRY)):
             snapshot = await self.scan(make_bars(close=99.0, peak_index=10))
         self.assertNotIn(SYMBOL, snapshot.positions)
         self.assertEqual(len(self.executor.submit.await_args_list), 1)
@@ -1165,7 +1182,7 @@ class AUTOBNSameCycleEntryTests(unittest.IsolatedAsyncioTestCase):
     async def test_held_reversal_confirmation_failure_still_manages_position(self):
         self.seed(make_observation(timestamp=NOW.timestamp(), earliest_open_timestamp=None),
                   self.position(trading.PositionSide.LONG))
-        self.data.bd_oi_windows.return_value = (OI_WINDOW[:-1] + (80.0,), OI_WINDOW[:-1])
+        self.data.bd_oi_windows.return_value = (trading.OIReading(80), OI_WINDOW[:-1])
         self.data.oi_5m.return_value = [{"sumOpenInterest": 80.0}]
         with patch.object(self.strategy, "check_side", new=AsyncMock(side_effect=RuntimeError("entry OI unavailable"))) as check:
             snapshot = await self.scan(make_bars(close=99.0, peak_index=10))
@@ -1189,7 +1206,7 @@ class AUTOBNSameCycleEntryTests(unittest.IsolatedAsyncioTestCase):
         self.executor.submit.side_effect = lambda order: trading.ExecutionResult(
             trading.ExecutionStatus.NO_POSITION, 0, order.price, order.entry_price, 1, 1
         )
-        with patch.object(self.strategy, "check_side", new=AsyncMock(return_value=(True, 1.0, 150.0))):
+        with patch.object(self.strategy, "check_side", new=AsyncMock(return_value=ENTRY)):
             snapshot = await self.scan(make_bars(close=99.0, peak_index=10))
         self.assertNotIn(SYMBOL, snapshot.positions)
         self.assertEqual(len(self.executor.submit.await_args_list), 1)
@@ -1203,7 +1220,7 @@ class AUTOBNSameCycleEntryTests(unittest.IsolatedAsyncioTestCase):
             make_bars(close=99.0, peak_index=10),
             highs=tuple([102.0] * 30), lows=tuple([98.0] * 30),
         )
-        with patch.object(self.strategy, "check_side", new=AsyncMock(return_value=(True, 1.0, 150.0))):
+        with patch.object(self.strategy, "check_side", new=AsyncMock(return_value=ENTRY)):
             outcome = await self.engine.process_instrument(SYMBOL, trading.MarketContext(now=NOW))
         self.assertEqual(outcome, trading.ScanOutcome.FAILED)
         self.assertEqual(len(self.executor.submit.await_args_list), 1)
@@ -1225,9 +1242,11 @@ class AUTOBNSameCycleEntryTests(unittest.IsolatedAsyncioTestCase):
             make_bars(close=99.0, peak_index=10),
             highs=tuple([102.0] * 30), lows=tuple([98.0] * 30),
         )
-        with patch.object(self.strategy, "check_side", new=AsyncMock(return_value=(True, 1.0, 150.0))):
-            with self.assertRaises(asyncio.CancelledError):
-                await self.engine.process_instrument(SYMBOL, trading.MarketContext(now=NOW))
+        with (
+            patch.object(self.strategy, "check_side", new=AsyncMock(return_value=ENTRY)),
+            self.assertRaises(asyncio.CancelledError),
+        ):
+            await self.engine.process_instrument(SYMBOL, trading.MarketContext(now=NOW))
         self.assertEqual(len(self.executor.submit.await_args_list), 1)
         self.assertEqual(self.executor.submit.await_args.args[0].intent.kind, trading.ActionKind.CLOSE)
 

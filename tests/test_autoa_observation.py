@@ -218,7 +218,10 @@ class AUTOAObservationCloseEngineTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory()
         self.addCleanup(self.directory.cleanup)
-        self.state = trading.TradingState("AUTOA", f"{self.directory.name}/state.json")
+        path = Path(self.directory.name) / "state.json"
+        path.write_text("{}", encoding="utf-8")
+        self.state = trading.TradingState("AUTOA", path)
+        self.state.load()
         self.strategy = trading.AUTOA(Mock())
         self.executor = Mock()
         self.executor.REQUIRES_ORDER_JOURNAL = False
@@ -229,7 +232,6 @@ class AUTOAObservationCloseEngineTests(unittest.IsolatedAsyncioTestCase):
             self.strategy,
             self.executor,
             self.state,
-            Mock(),
             Mock(),
             Mock(),
             Mock(),
@@ -247,6 +249,7 @@ class AUTOAObservationCloseEngineTests(unittest.IsolatedAsyncioTestCase):
             quantity=100,
             price=105.0,
             entry_price=100.0,
+            signal=trading.OrderSignal(signal_time=NOW, strategy_version=None),
         )
         self.context = trading.MarketContext(now=NOW)
 
@@ -271,6 +274,8 @@ class AUTOAObservationCloseEngineTests(unittest.IsolatedAsyncioTestCase):
                 status=trading.ExecutionStatus.FILLED,
                 quantity=100,
                 price=105.0,
+                executed_quantity=100,
+                fill_price=105.0,
                 entry_price=100.0,
                 original_quantity=100,
                 remaining_quantity=0,
@@ -311,6 +316,8 @@ class AUTOAObservationCloseEngineTests(unittest.IsolatedAsyncioTestCase):
                 status=trading.ExecutionStatus.FILLED,
                 quantity=50,
                 price=105.0,
+                executed_quantity=50,
+                fill_price=105.0,
                 entry_price=100.0,
                 ratio=0.5,
                 original_quantity=100,
