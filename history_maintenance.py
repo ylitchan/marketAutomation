@@ -5,7 +5,7 @@ import datetime as dt
 import logging
 from zoneinfo import ZoneInfo
 
-from close_report import rebuild_close_report
+from close_report import CloseReports
 from market_archive import archive_market_history
 from trade_history import TradeHistory
 
@@ -16,7 +16,8 @@ _SHANGHAI = ZoneInfo("Asia/Shanghai")
 class HistoryMaintenance:
     def __init__(self, histories: tuple[TradeHistory, ...]):
         self.histories = histories
-        (self.logs,) = {history.root.parent for history in histories}
+        (logs,) = {history.root.parent for history in histories}
+        self._reports = CloseReports(logs)
         self._reported = None
         self._archive_day = None
 
@@ -25,9 +26,9 @@ class HistoryMaintenance:
         revisions = tuple(history.close_revision for history in self.histories)
         if self._reported != revisions:
             try:
-                await asyncio.to_thread(rebuild_close_report, self.logs)
+                await asyncio.to_thread(self._reports.rebuild)
             except Exception:
-                logger.exception("平仓报表未更新，保留上次结果，下轮重试")
+                logger.exception("部分平仓报表未更新，保留原文件，下轮重试")
             else:
                 self._reported = revisions
 

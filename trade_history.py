@@ -129,17 +129,27 @@ def _execution_ids(stream):
     return ids
 
 
-def trade_files(directory):
+def trade_month_paths(directory):
     try:
         paths = list(directory.iterdir())
     except FileNotFoundError:
         return
     for path in paths:
-        if not re.fullmatch(r"[0-9]{4}-(0[1-9]|1[0-2])\.jsonl", path.name):
-            continue
-        # Python 3.14 的 is_file 会把读取文件属性失败当作文件不存在。
-        if not stat.S_ISREG(path.stat(follow_symlinks=False).st_mode):
-            raise OSError(f"成交流水不是普通文件: {path}")
+        if re.fullmatch(r"[0-9]{4}-(0[1-9]|1[0-2])\.jsonl", path.name):
+            yield path
+
+
+def trade_file_stat(path):
+    # Python 3.14 的 is_file 会把读取文件属性失败当作文件不存在。
+    info = path.stat(follow_symlinks=False)
+    if not stat.S_ISREG(info.st_mode):
+        raise OSError(f"成交流水不是普通文件: {path}")
+    return info
+
+
+def trade_files(directory):
+    for path in trade_month_paths(directory):
+        trade_file_stat(path)
         yield path
 
 

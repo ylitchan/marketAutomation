@@ -102,14 +102,16 @@ class HistoryTests(unittest.IsolatedAsyncioTestCase):
 
     def report_rows(self):
         logs = self.root / "logs"
-        if not rebuild_close_report(logs):
-            return []
-        with closing(
-            load_workbook(logs / "close_records.xlsx", read_only=True)
-        ) as book:
-            sheet = book["A股" if self.market == "AUTOA" else "币安期货"]
-            columns, *rows = sheet.values
-            return [dict(zip(columns, row, strict=True)) for row in rows]
+        count = rebuild_close_report(logs)
+        reports = sorted(logs.glob("close_records_????.xlsx"))
+        self.assertEqual(bool(reports), bool(count))
+        result = []
+        for path in reports:
+            with closing(load_workbook(path, read_only=True)) as book:
+                sheet = book["A股" if self.market == "AUTOA" else "币安期货"]
+                columns, *rows = sheet.values
+                result.extend(dict(zip(columns, row, strict=True)) for row in rows)
+        return result
 
     def seed(self, position, symbol=BN):
         self.state.apply(t.StatePatch(positions=((symbol, position),)))
@@ -268,7 +270,9 @@ class HistoryTests(unittest.IsolatedAsyncioTestCase):
         )
         self.gateway.query_order.side_effect = TimeoutError()
         self.gateway.position_amount.return_value = (0, 0)
-        self.assertEqual(await self.process(), t.ScanOutcome.PROCESSED)
+        later = NOW + dt.timedelta(days=40)
+        with patch.object(t, "market_time", side_effect=lambda now=None: now or later):
+            self.assertEqual(await self.process(now=later), t.ScanOutcome.PROCESSED)
         self.assertFalse(
             self.state.pending_symbols() or self.state.snapshot().positions
         )
@@ -279,6 +283,10 @@ class HistoryTests(unittest.IsolatedAsyncioTestCase):
             (trade["execution_id"], trade["close_status"]),
             (order.client_order_id, "full"),
         )
+        [row] = self.report_rows()
+        self.assertEqual(row["平仓时间"], NOW.strftime("%Y-%m-%d %H:%M:%S"))
+        self.assertTrue((self.root / "logs/close_records_2026.xlsx").is_file())
+        self.assertFalse((self.root / "logs/close_records_2027.xlsx").exists())
         self.gateway.query_order.assert_awaited_once_with(BN, order.client_order_id)
         self.gateway.submit.assert_not_awaited()
 
@@ -2939,6 +2947,9 @@ class HistoryTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.rows("trades"))
         legacy = self.root / "close_records.xlsx"
         legacy.write_bytes(b"prior workbook stays as is")
+        combined = self.root / "logs" / "close_records.xlsx"
+        combined.parent.mkdir(exist_ok=True)
+        combined.write_bytes(b"previous combined report")
         for _ in range(2):
             self.start()
             await self.flush()
@@ -2948,6 +2959,7 @@ class HistoryTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((row["平仓价格"], row["平仓盈亏(USDT/CNY)"]), (85, -30))
             self.assertEqual(event["fill_price"], 84.5)
         self.assertEqual(legacy.read_bytes(), b"prior workbook stays as is")
+        self.assertEqual(combined.read_bytes(), b"previous combined report")
         self.gateway.submit.assert_awaited_once()
 
     async def test_real_quantity_precision_reports_the_increment_not_the_decimal_mask(
@@ -4262,6 +4274,10 @@ class HistoryTests(unittest.IsolatedAsyncioTestCase):
         self.gateway.query_order.assert_awaited_once()
         self.assertIsNone(self.state.pending_order(BN))
         self.assertEqual(self.rows("trades"), [original])
+        [row] = self.report_rows()
+        self.assertEqual(row["订单编号"], original["execution_id"])
+        self.assertTrue((self.root / "logs/close_records_2026.xlsx").is_file())
+        self.assertFalse((self.root / "logs/close_records_2027.xlsx").exists())
 
     async def test_first_confirmation_after_month_end_uses_confirmation_month(self):
         self.seed(held())
@@ -4287,6 +4303,11 @@ class HistoryTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(
             (self.state.history.root / "trades" / "2027-02.jsonl").is_file()
         )
+        [row] = self.report_rows()
+        self.assertEqual(row["订单编号"], original["execution_id"])
+        self.assertEqual(row["平仓时间"], later.strftime("%Y-%m-%d %H:%M:%S"))
+        self.assertTrue((self.root / "logs/close_records_2027.xlsx").is_file())
+        self.assertFalse((self.root / "logs/close_records_2026.xlsx").exists())
         self.gateway.submit.assert_awaited_once()
 
 

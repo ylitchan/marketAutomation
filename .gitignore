@@ -16,6 +16,8 @@ alert_all*.json
 /logs/autobn/
 /logs/autoa/
 close_records.xlsx
+/logs/close_records_[0-9][0-9][0-9][0-9].xlsx
+/logs/~$close_records_[0-9][0-9][0-9][0-9].xlsx
 binance_requests.log*
 .backtest_cache/
 
