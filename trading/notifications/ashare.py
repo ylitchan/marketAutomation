@@ -4,6 +4,7 @@ from trading.domain.order import ActionKind
 from trading.domain.position import StrategyTag, format_strategy_tags
 from trading.notifications.formatter import (
     DailyPosition,
+    format_close_action,
     format_daily_positions_notification,
     format_trade_notification,
 )
@@ -21,28 +22,47 @@ def signal_message(intent):
 
 
 def trade_message(order, result, position):
-    intent = order.intent
     if StrategyTag.N not in position.strategy:
         return None
+    intent = order.intent
+    close_reason = ""
     if intent.kind == ActionKind.OPEN:
-        return format_trade_notification(
-            "AUTOA", "开仓", position.name, signal_message(intent)
-        )
-    if intent.kind == ActionKind.ADD:
-        msg = (
-            f"{position.name} 加仓\n策略:{format_strategy_tags(position.strategy)}\n委托价格:{intent.price:.2f}\n"
-            f"止盈:{position.take_profit:.2f}\n止损:{position.stop_loss:.2f}"
-        )
-        return format_trade_notification("AUTOA", "开仓", position.name, msg)
-    profit = intent.price / result.entry_price - 1 if result.entry_price > 0 else 0
-    pnl = (intent.price - result.entry_price) * result.quantity
-    msg = (
-        f"{position.name} 平仓\n策略:{format_strategy_tags(position.strategy)}\n持仓方向:{position.position_side.value}\n"
-        f"委托价格:{intent.price:.2f}\n成交股数:{result.quantity}\n平仓比例:{result.ratio:.2%}\n"
-        f"剩余股数:{result.remaining_quantity}\n平仓盈亏:{pnl:.2f} CNY\n"
-        f"平仓收益:{profit:.2%}\n平仓依据:{intent.exit_reason}"
+        action = "开仓"
+        details = {
+            "价格": f"{intent.price:.2f}",
+            "止盈": f"{intent.position.take_profit:.2f}",
+            "止损": f"{intent.position.stop_loss:.2f}",
+            "收益率": f"{intent.signal_return:.2%}",
+        }
+    elif intent.kind == ActionKind.ADD:
+        action = "加仓"
+        details = {
+            "委托价格": f"{intent.price:.2f}",
+            "止盈": f"{position.take_profit:.2f}",
+            "止损": f"{position.stop_loss:.2f}",
+        }
+    else:
+        remaining = result.remaining_quantity
+        action = format_close_action(remaining)
+        close_reason = intent.exit_reason
+        profit = intent.price / result.entry_price - 1 if result.entry_price > 0 else 0
+        pnl = (intent.price - result.entry_price) * result.quantity
+        details = {
+            "委托价格": f"{intent.price:.2f}",
+            "成交股数": result.quantity,
+            "平仓比例": f"{result.ratio:.2%}",
+            "剩余股数": remaining if remaining is not None else "待确认",
+            "平仓盈亏": f"{pnl:.2f} CNY",
+            "平仓收益": f"{profit:.2%}",
+        }
+    return format_trade_notification(
+        "AUTOA",
+        position.name,
+        position,
+        action=action,
+        details=details,
+        close_reason=close_reason,
     )
-    return format_trade_notification("AUTOA", "平仓", position.name, msg)
 
 
 async def build_daily_report(data, now, state):

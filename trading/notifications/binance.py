@@ -2,9 +2,10 @@
 
 from trading.domain.numbers import positive_number
 from trading.domain.order import ActionKind
-from trading.domain.position import PositionSide, StrategyTag, format_strategy_tags
+from trading.domain.position import PositionSide, format_strategy_tags
 from trading.notifications.formatter import (
     DailyPosition,
+    format_close_action,
     format_daily_positions_notification,
     format_trade_notification,
 )
@@ -24,29 +25,44 @@ def signal_message(intent):
 
 def trade_message(order, result, position):
     intent = order.intent
+    is_long = position.position_side == PositionSide.LONG
+    side = "多" if is_long else "空"
+    close_reason = ""
     if intent.kind == ActionKind.CLOSE:
-        pnl = (intent.price - result.entry_price) * (
-            1 if position.position_side == PositionSide.LONG else -1
-        )
-        msg = (
-            f"{intent.symbol} 平仓\n策略:{format_strategy_tags(position.strategy)}\n持仓方向:{position.position_side.value}"
-            f"\n委托价格:{intent.price}\n委托数量:{result.original_quantity}\n平仓比例:{result.ratio:.2%}"
-            f"\n平仓盈亏:{pnl * result.quantity} USDT\n平仓收益:{pnl / result.entry_price if result.entry_price else 0:.2%}"
-            f"\n止盈次数:{position.tp_count}\n平仓依据:{intent.position.close_reason}"
-        )
-        return format_trade_notification("AUTOBN", "平仓", intent.symbol, msg)
-    tags = (
-        (*intent.position.strategy, StrategyTag.DCA)
-        if intent.kind == ActionKind.ADD
-        else intent.position.strategy
+        remaining = result.remaining_quantity
+        if order.confirmed_trade is not None:
+            remaining = order.confirmed_trade.get("remaining_quantity")
+        action = f"{side}头{format_close_action(remaining)}"
+        close_reason = intent.position.close_reason
+        pnl = (intent.price - result.entry_price) * (1 if is_long else -1)
+        details = {
+            "委托价格": intent.price,
+            "委托数量": result.original_quantity,
+            "平仓比例": f"{result.ratio:.2%}",
+            "平仓盈亏": f"{pnl * result.quantity} USDT",
+            "平仓收益": f"{pnl / result.entry_price if result.entry_price else 0:.2%}",
+            "止盈次数": position.tp_count,
+        }
+    else:
+        action = f"开{side}" if intent.kind == ActionKind.OPEN else f"{side}头加仓"
+        rate = abs(intent.position.take_profit - order.price) / order.price
+        details = {
+            "杠杆": f"{order.leverage}x",
+            "委托数量": result.original_quantity,
+            "委托价格": order.price,
+            "名义价值": f"{order.notional} USDT",
+            "账户余额": f"{order.account_equity:.2f}",
+            "仓位比例": f"{order.notional / order.account_equity:.2%}",
+            "收益率": f"{rate:.2%}",
+        }
+    return format_trade_notification(
+        "AUTOBN",
+        intent.symbol,
+        position,
+        action=action,
+        details=details,
+        close_reason=close_reason,
     )
-    rate = abs(intent.position.take_profit - order.price) / order.price
-    msg = (
-        f"{intent.symbol} 开仓\n策略:{format_strategy_tags(tags)}\n持仓方向:{intent.position.position_side.value}"
-        f"\n杠杆:{order.leverage}x\n委托数量:{result.original_quantity}\n委托价格:{order.price}\n名义价值:{order.notional} USDT"
-        f"\n账户余额:{order.account_equity:.2f}\n仓位比例:{order.notional / order.account_equity:.2%}\n收益率:{rate:.2%}"
-    )
-    return format_trade_notification("AUTOBN", "开仓", intent.symbol, msg)
 
 
 async def build_daily_report(data, now, state):

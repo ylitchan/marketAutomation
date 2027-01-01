@@ -128,4 +128,4 @@ def settle_fill(
         strategy.data.resolve_position_recovery(
             symbol, matched_side=after.position_side.value
         )
-    return position
+    return position, result

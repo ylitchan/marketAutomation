@@ -396,7 +396,7 @@ class TradingEngine:
             result = await self.executor.complete_result(order, result)
         finally:
             # 余仓补查被取消或失败也必须提交已确认成交，不能据此反手。
-            position = settle_fill(
+            position, settled_result = settle_fill(
                 self.strategy,
                 self.state,
                 self.logger,
@@ -413,7 +413,7 @@ class TradingEngine:
                 self.messages.signal_message(intent),
                 channel=self.messages.SIGNAL_CHANNEL,
             )
-        message = self.messages.trade_message(order, result, position)
+        message = self.messages.trade_message(order, settled_result, position)
         if message:
             await self.notifications.send(message, channel="pushplus")
         if durable and intent.kind == ActionKind.CLOSE:

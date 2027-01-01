@@ -1,9 +1,10 @@
 """交易通知和每日持仓的通用展示格式。"""
 
-import datetime
-import re
-from collections.abc import Sequence
+import math
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+
+from trading.domain.position import Position, format_strategy_tags
 
 
 @dataclass(frozen=True)
@@ -35,54 +36,37 @@ class DailyPosition:
 
 def format_trade_notification(
     market: str,
-    action: str,
     symbol: str,
-    message: str,
-    success: bool = True,
+    position: Position,
+    *,
+    action: str,
+    details: Mapping[str, str | float],
+    close_reason: str,
 ) -> TradeNotification:
-    status_icon = "✅" if success else "❌"
-    status_text = "成功" if success else "失败"
-    title = f"{symbol} {action}{status_text}"
-
-    lines = [line.strip() for line in message.splitlines() if line.strip()]
-    detail_lines = []
-    quote_lines = []
-    body_lines = lines[1:]
-    if not success and len(lines) == 1:
-        reason_parts = re.split(r"失败[：:]|跳过[：:]", lines[0], maxsplit=1)
-        if len(reason_parts) == 2 and reason_parts[1].strip():
-            body_lines = [f"原因:{reason_parts[1].strip()}"]
-    for line in body_lines:
-        if ":" in line or "：" in line:
-            separator = ":" if ":" in line else "："
-            label, value = line.split(separator, 1)
-            detail_lines.append(f"- **{label.strip()}：** {value.strip()}")
-        else:
-            quote_lines.append(f"> {line}")
-
-    content_parts = [
-        f"# {status_icon} {market} · {action}{status_text}",
+    strategy = format_strategy_tags(position.strategy) or "N/A"
+    title = f"【{strategy}】{symbol} {action}"
+    lines = [
+        f"# ✅ {market} · {action}",
         "",
         f"## {symbol}",
         "",
+        f"- **策略：** {strategy}",
+        f"- **持仓方向：** {position.position_side.value}",
     ]
-    if detail_lines:
-        content_parts.extend(detail_lines)
-    if quote_lines:
-        if detail_lines:
-            content_parts.extend(["", "---", ""])
-        content_parts.extend(quote_lines)
-    if not success:
-        content_parts.extend(
-            [
-                "",
-                f"- **时间：** {datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
-                "",
-                "> 本次交易动作未完成，请检查账户、持仓及运行日志。",
-            ]
-        )
+    lines.extend(f"- **{label}：** {value}" for label, value in details.items())
+    if reason := close_reason.strip():
+        title += f"·{reason}"
+        lines.append(f"- **平仓依据：** {reason}")
+    return TradeNotification(title=title, content="\n".join(lines))
 
-    return TradeNotification(title=title, content="\n".join(content_parts))
+
+def format_close_action(remaining_quantity: float | None) -> str:
+    if type(remaining_quantity) in (int, float):
+        if remaining_quantity == 0:
+            return "全平"
+        if 0 < remaining_quantity < math.inf:
+            return "部分平仓"
+    return "平仓（余仓待确认）"
 
 
 def _format_money(value: float, currency: str) -> str:
