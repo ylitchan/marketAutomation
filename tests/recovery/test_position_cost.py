@@ -21,7 +21,7 @@ class PositionCostTests(HistoryCase):
         self.assertEqual(await self.process(), ScanOutcome.PROCESSED)
         self.start()
         data = BinanceMarketData(self.gateway, Mock())
-        data.cache.bootstrap_attempted = True
+        data.cache.universe = (BN,)
         data.begin_slot = AsyncMock(side_effect=lambda symbols, deadline: symbols)
         data.end_slot = AsyncMock()
         data.wait_ready = self.data.wait_ready

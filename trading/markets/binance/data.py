@@ -35,7 +35,6 @@ class BinanceCache:
     oi_history: dict = field(default_factory=dict)
     oi_5m: dict = field(default_factory=dict)
     basis_rate: dict = field(default_factory=dict)
-    bootstrap_attempted: bool = False
     retry_positions: bool = False
     positions: AccountPositions | None = None
     positions_at: datetime | None = None
@@ -59,11 +58,10 @@ class BinanceMarketData(MarketData):
         self._closing = False
         self._slot_lock = asyncio.Lock()
         self._slot_symbols = set()
-        self._subscribed_symbols = set()
+        self._subscribed_at_ns: dict[str, int] = {}
         self._slot_events = {}
         self._latest_klines = {}
         self._slot_deadline = None
-        self._subscribed_at_ns = None
         self._cycle_at = None
         self._connection_generation = 0
         self._active_generation = None
@@ -81,10 +79,23 @@ class BinanceMarketData(MarketData):
         self._slot_symbols.update(symbols)
         self._slot_events = {symbol: asyncio.Event() for symbol in self._slot_symbols}
         self._slot_deadline = deadline
+        await self._sync_slot()
+        return tuple(sorted(self._slot_symbols))
+
+    async def extend_slot(self, symbols):
+        if self._closing or self._slot_deadline is None:
+            raise RuntimeError("没有活动行情批次")
+        for symbol in symbols:
+            if symbol not in self._slot_symbols:
+                self._slot_symbols.add(symbol)
+                self._slot_events[symbol] = asyncio.Event()
+        await self._sync_slot()
+
+    async def _sync_slot(self):
         async with self._slot_lock:
             await self._unsubscribe_completed()
             if not self._slot_symbols:
-                return ()
+                return
             if self._stream is not None and not self._stream.disconnected.is_set():
                 try:
                     await self._subscribe_active()
@@ -92,20 +103,18 @@ class BinanceMarketData(MarketData):
                     self._connection_failed(error)
         if self._ws_task is None or self._ws_task.done():
             self._ws_task = asyncio.create_task(self._ws_loop())
-        return tuple(sorted(self._slot_symbols))
 
     async def _subscribe_active(self):
-        added = self._slot_symbols - self._subscribed_symbols
+        if self._active_generation is None:
+            self._subscribed_at_ns.clear()
+        added = self._slot_symbols - self._subscribed_at_ns.keys()
         if added:
             await self._stream.subscribe_batch(sorted(added))
-            self._subscribed_symbols.update(added)
+            self._subscribed_at_ns.update(dict.fromkeys(added, time.monotonic_ns()))
             self.logger.info(
-                f"WS新增订阅:{len(added)} 保留订阅:{len(self._subscribed_symbols)}"
+                f"WS新增订阅:{len(added)} 保留订阅:{len(self._subscribed_at_ns)}"
             )
-        # 首次连接/重连只接受确认订阅后的事件，已有连接增量订阅不打断其他行情。
-        if self._active_generation is None:
-            self._subscribed_at_ns = time.monotonic_ns()
-            self._active_generation = self._connection_generation
+        self._active_generation = self._connection_generation
 
     async def end_slot(self):
         self._slot_events.clear()
@@ -116,11 +125,12 @@ class BinanceMarketData(MarketData):
             self.logger.info(f"WS继续保留待处理标的:{len(self._slot_symbols)}")
 
     async def _unsubscribe_completed(self):
-        completed = sorted(self._subscribed_symbols - self._slot_symbols)
+        completed = sorted(self._subscribed_at_ns.keys() - self._slot_symbols)
         if completed and self._stream is not None:
             try:
                 await self._stream.unsubscribe_batch(completed)
-                self._subscribed_symbols.difference_update(completed)
+                for symbol in completed:
+                    del self._subscribed_at_ns[symbol]
                 self.logger.info(
                     f"WS检测结束退订:{len(completed)} 待处理:{len(self._slot_symbols)}"
                 )
@@ -175,7 +185,7 @@ class BinanceMarketData(MarketData):
                             )
                         )
                         await self._stream.open()
-                        self._subscribed_symbols.clear()
+                        self._active_generation = None
                         await self._subscribe_active()
                     self.logger.info("币安K线WS连接已建立（官方SDK market）")
                 # SDK处理Ping/Pong；仅在接收结束、异常或轮换时恢复连接。
@@ -190,6 +200,8 @@ class BinanceMarketData(MarketData):
 
     async def close(self):
         self._closing = True
+        if close := getattr(self.gateway, "close", None):
+            close()
         self._active_generation = None
         if self._ws_task is not None:
             self._ws_task.cancel()
@@ -206,7 +218,7 @@ class BinanceMarketData(MarketData):
         self._slot_symbols.clear()
         self._latest_klines.clear()
         self._slot_events.clear()
-        self._subscribed_symbols.clear()
+        self._subscribed_at_ns.clear()
 
     def _handle_ws_message(self, payload, generation):
         if generation != self._active_generation or self._closing:
@@ -220,7 +232,7 @@ class BinanceMarketData(MarketData):
             not isinstance(k, dict)
             or not isinstance(symbol, str)
             or k.get("s") != symbol
-            or symbol not in self._subscribed_symbols
+            or symbol not in self._subscribed_at_ns
             or symbol not in self._slot_symbols
             or k.get("i") != "1d"
             or k.get("x") is not False
@@ -234,7 +246,7 @@ class BinanceMarketData(MarketData):
             if (
                 type(event_ms) is not int
                 or k.get("T") != start + self.KLINE_INTERVAL_MS - 1
-                or event_ms <= clock.at_ms(self._subscribed_at_ns)
+                or self._predates_subscription(symbol, event_ms)
                 or (previous is not None and event_ms <= previous[0])
             ):
                 return
@@ -251,9 +263,9 @@ class BinanceMarketData(MarketData):
             self._disconnect_notified = False
             self.logger.info("币安K线WS行情已恢复")
 
-    def _predates_subscription(self, stamp):
+    def _predates_subscription(self, symbol, stamp):
         # 校时后需用新样本重新换算原来的订阅确认时刻。
-        at = self._subscribed_at_ns
+        at = self._subscribed_at_ns.get(symbol)
         return at is not None and stamp <= self.gateway.clock.at_ms(at)
 
     def _latest_bar(self, symbol):
@@ -262,7 +274,7 @@ class BinanceMarketData(MarketData):
         if (
             value is None
             or self._active_generation is None
-            or self._predates_subscription(value[0])
+            or self._predates_subscription(symbol, value[0])
             or self._slot_deadline is None
             or time.monotonic() >= self._slot_deadline
             or value[1][0] != _period_start(now, self.KLINE_INTERVAL_MS)
@@ -283,7 +295,7 @@ class BinanceMarketData(MarketData):
             not start <= signal.quote_ms <= event_ms < start + self.FIVE_MIN_PERIOD_MS
             or event_ms > now + 500
             or now - signal.quote_ms >= 55_000
-            or self._predates_subscription(signal.quote_ms)
+            or self._predates_subscription(symbol, signal.quote_ms)
         ):
             return None
         return tuple(map(float, bar[2:6]))
@@ -376,43 +388,63 @@ class BinanceMarketData(MarketData):
         if matched_side is None or self.cache.recovery.get(symbol) == matched_side:
             self.cache.recovery.pop(symbol, None)
 
-    async def bootstrap(self, now, *, verify_positions=False):
+    async def bootstrap(self, now, *, verify_positions=False, prefetch=None):
         self._cycle_at = now
         await self.gateway.clock.sync()
-        first = not self.cache.bootstrap_attempted and not self.cache.universe
-        self.cache.bootstrap_attempted = True
-        try:
-            if first:
-                return await self.refresh(now)
-            if self.cache.retry_positions or verify_positions:
-                await self.account_positions(now)
-        except Exception:
-            self.logger.exception(
-                "首次交易对获取失败，等待每日刷新"
-                if first
-                else "重试账户核对失败，保留本地状态"
+        need_pool = not self.cache.universe
+        need_account = (
+            self.cache.retry_positions
+            or verify_positions
+            or (need_pool and self.cache.positions is None)
+        )
+        if need_pool and prefetch is not None:
+            group, context = prefetch
+            context.universe_request = group.create_task(
+                self.refresh(now, positions=False)
             )
+            need_pool = False
+        if not need_pool and not need_account:
+            return False
+        return await self.refresh(now, metadata=need_pool, positions=need_account)
+
+    async def refresh(self, now, *, metadata=True, positions=True):
+        queries = []
+        if metadata:
+            queries.append(
+                self.gateway.call(
+                    self.gateway.market_client.rest_api.exchange_information
+                )
+            )
+        if positions:
+            queries.append(self.account_positions(now))
+        results = await asyncio.gather(*queries, return_exceptions=True)
+        if positions:
+            account = results.pop()
+            if isinstance(account, BaseException):
+                self.logger.warning(
+                    f"实际持仓核对失败:{type(account).__name__}，保留本地状态"
+                )
+        if not metadata:
+            return False
+        (response,) = results
+        if isinstance(response, BaseException):
+            reason = type(response).__name__
+        elif not isinstance(response, dict) or not isinstance(
+            response.get("symbols"), list
+        ):
+            reason = "结构无效"
+        else:
+            try:
+                if self._update_contracts(response["symbols"]):
+                    return True
+                reason = "没有可交易的 USDT 合约"
+            except ArithmeticError, ValueError, TypeError, LookupError:
+                reason = "合约规则无效"
+        action = "保留旧池" if self.cache.universe else "标的池为空，下轮扫描重试"
+        self.logger.warning(f"交易对元数据刷新失败:{reason}，{action}")
         return False
 
-    async def refresh(self, now):
-        response, positions = await asyncio.gather(
-            self.gateway.call(self.gateway.market_client.rest_api.exchange_information),
-            self.account_positions(now),
-            return_exceptions=True,
-        )
-        if isinstance(positions, BaseException):
-            self.logger.warning(
-                f"实际持仓核对失败:{type(positions).__name__}，保留本地状态"
-            )
-        if isinstance(response, BaseException):
-            self.logger.warning(
-                f"交易对元数据刷新失败:{type(response).__name__}，保留旧池"
-            )
-            return False
-        symbols = response.get("symbols") if isinstance(response, dict) else None
-        if not isinstance(symbols, list):
-            self.logger.warning("交易对元数据结构无效，保留旧池")
-            return False
+    def _update_contracts(self, symbols):
         contracts = defaultdict(list)
         universe = {}
         for row in symbols:
@@ -434,7 +466,6 @@ class BinanceMarketData(MarketData):
             return False
         self.cache.symbols_info = metadata
         self.cache.universe = tuple(universe)
-        self.cache.bootstrap_attempted = True
         return True
 
     async def fetch_bars(self, symbol, context):

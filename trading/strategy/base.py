@@ -1,3 +1,4 @@
+import asyncio
 from abc import ABC, abstractmethod
 
 from trading.domain.decision import Decision
@@ -25,11 +26,16 @@ class MarketStrategy(ABC):
 
     @abstractmethod
     async def prepare_cycle(
-        self, now, state: StateSnapshot
+        self,
+        now,
+        state: StateSnapshot,
+        *,
+        scan_group: asyncio.TaskGroup | None = None,
     ) -> tuple[MarketContext | None, StatePatch]: ...
 
     @abstractmethod
-    def scan_candidates(self, state: StateSnapshot) -> tuple[str, ...]: ...
+    def scan_candidates(self, state: StateSnapshot) -> tuple[str, ...] | None:
+        """None 表示候选池尚未就绪，空元组表示本窗口没有候选。"""
 
     def recovery_candidates(self):
         return ()

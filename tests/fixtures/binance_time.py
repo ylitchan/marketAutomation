@@ -215,7 +215,7 @@ class BinanceTimeCase(HistoryCase):
         self.data._stream = Mock(subscribe_batch=AsyncMock())
         self.data._connection_generation = 1
         self.data._active_generation = 1
-        self.data._subscribed_at_ns = time.monotonic_ns() - 15_000_000_000
+        self.data._subscribed_at_ns = {BN: time.monotonic_ns() - 15_000_000_000}
         start = self.exchange.server // DAY * DAY
         self.data.cache.kline_history[BN] = tuple(
             (start - i * DAY, 100, 105, 95, 100, 30) for i in range(29, 0, -1)

@@ -2,6 +2,8 @@ import asyncio
 import unittest
 from unittest.mock import AsyncMock, patch
 
+import requests
+
 from trading.markets.binance.clock import BinanceClock
 
 SERVER_MS = 1_800_000_000_000
@@ -110,6 +112,32 @@ class BinanceClockTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await self.clock.sync(rejected=1))
         self.assertEqual(self.clock.generation, 2)
 
+    async def test_failure_warning_reports_reason_and_rtt_without_private_data(self):
+        private = "https://invalid.test/time?signature=fake-key"
+
+        async def fetch():
+            self.advance(delay_ms)
+            if isinstance(response, Exception):
+                raise response
+            return response
+
+        for response, delay_ms, reason in (
+            (requests.ReadTimeout(private), 43, "timeout"),
+            (RuntimeError(private), 27, "request_error"),
+            ({"msg": private}, 15, "missing_server_time"),
+            ({"serverTime": private}, 8, "invalid_server_time"),
+            ({"serverTime": SERVER_MS}, 1001, "rtt_out_of_range"),
+        ):
+            with self.subTest(reason=reason):
+                with self.assertLogs(level="WARNING") as logs:
+                    self.assertFalse(await BinanceClock(fetch).sync())
+                self.assertEqual(
+                    logs.records[0].getMessage(),
+                    "币安校时失败，未更新时钟样本 "
+                    f"reason={reason} rtt_ms={delay_ms:.3f}",
+                )
+                self.assertNotIn(private, "\n".join(logs.output))
+
     async def test_invalid_samples_keep_local_time_without_authorizing_retry(self):
         invalid = (
             None,
@@ -162,8 +190,9 @@ class BinanceClockTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_hung_fetch_times_out(self):
         self.fetch.side_effect = asyncio.Event().wait
-        with self.assertLogs(level="WARNING"):
+        with self.assertLogs(level="WARNING") as logs:
             self.assertFalse(await asyncio.wait_for(self.clock.sync(), 2))
+        self.assertIn("reason=timeout", logs.output[0])
         self.assertEqual(self.clock.generation, 0)
         self.assertFalse(await self.clock.sync(rejected=0))
         self.fetch.assert_awaited_once_with()

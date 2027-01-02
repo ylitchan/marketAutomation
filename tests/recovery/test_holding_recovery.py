@@ -394,12 +394,43 @@ class HoldingRecoveryTests(HistoryCase):
             self.state.snapshot().observations[BN].earliest_open_timestamp
         )
 
+    async def test_confirmed_flat_cooldown_wins_over_new_observation(self):
+        self.long_observation()
+        self.state.save()
+        self.state.remember_order(
+            PreparedOrder(
+                TradeIntent(ActionKind.CLOSE, BN, held(), 84, 10),
+                1,
+                84,
+                100,
+                client_order_id="at-recovery-flat",
+            ),
+            durable=True,
+        )
+        self.start()
+        self.gateway.position_amount.return_value = None
+        self.gateway.query_order.return_value = {"status": "FILLED", "executedQty": "1"}
+        self.assertEqual(await self.process(), ScanOutcome.PROCESSED)
+        self.start()
+        self.assertIsNotNone(self.state.pending_holding(BN))
+        self.data.recovery_symbols.return_value = (BN,)
+        self.data.positions_for_recovery = AsyncMock(return_value=[])
+        self.data.fetch_bars.return_value = bars(102, 12)
+        self.assertEqual(await self.process(), ScanOutcome.PROCESSED)
+        self.assertIsNone(self.state.pending_holding(BN))
+        self.assertTrue(
+            self.state.snapshot()
+            .observations[BN]
+            .is_reopen_cooldown_active(NOW.timestamp() + 300)
+        )
+        self.gateway.submit.assert_not_awaited()
+
     async def test_conflict_after_add_rechecks_position_until_resolved(self):
         pos = held(entry_price=115)
         self.seed(pos)
         self.state.save()
         data = BinanceMarketData(self.gateway, Mock())
-        data.cache.bootstrap_attempted = True
+        data.cache.universe = (BN,)
         data.precision = self.data.precision
         data.wait_ready = self.data.wait_ready
         data.fetch_bars = self.data.fetch_bars

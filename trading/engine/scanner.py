@@ -26,39 +26,57 @@ class MarketScanner:
 
     async def scan(self, now, deadline, process):
         self.state.retry_snapshot()
-        context, patch = await self.strategy.prepare_cycle(now, self.state.snapshot())
-        self.state.apply(patch)
-        if context is None:
-            return
+        data = self.strategy.data
         window = int(now.timestamp() // (self.BATCH_WINDOW_MINUTES * 60))
         slot = now.minute % self.BATCH_SLOT_COUNT
-        state = self.state.snapshot()
-        candidates = ()
-        if not context.exit_only:
-            if self.window_id != window:
-                self.window_id = window
-                self.snapshot = tuple(sorted(self.strategy.scan_candidates(state)))
-            candidates = self.snapshot[slot :: self.BATCH_SLOT_COUNT]
-        data = self.strategy.data
-        pending = self.state.pending_symbols()
-        symbols = dict.fromkeys(
-            (*candidates, *state.positions, *self.strategy.recovery_candidates())
-        )
-        for symbol in pending:
-            symbols.pop(symbol, None)
-            # 上轮未完成的行情也不能重新进入本轮补查任务。
-            data.complete_slot_symbol(symbol)
+        slot_started = False
         try:
             async with asyncio.TaskGroup() as group:
+                context, patch = await self.strategy.prepare_cycle(
+                    now, self.state.snapshot(), scan_group=group
+                )
+                self.state.apply(patch)
+                if context is None:
+                    return
+                state = self.state.snapshot()
+                pending = self.state.pending_symbols()
+                recovery = self.strategy.recovery_candidates()
+                priority = dict.fromkeys((*state.positions, *recovery))
+                for symbol in pending:
+                    priority.pop(symbol, None)
+                    data.complete_slot_symbol(symbol)
                 tasks = [
                     group.create_task(process(symbol, context)) for symbol in pending
                 ]
-                active = await data.begin_slot(tuple(symbols), deadline)
-                for symbol in active:
-                    work = self._process_slot_symbol(symbol, context, process)
-                    tasks.append(group.create_task(work))
+                request = context.universe_request
+
+                def schedule(symbols):
+                    for symbol in symbols:
+                        work = self._process_slot_symbol(symbol, context, process)
+                        tasks.append(group.create_task(work))
+
+                if request is not None and not request.done() and priority:
+                    slot_started = True
+                    active = await data.begin_slot(tuple(priority), deadline)
+                    schedule(active)
+                if request is not None:
+                    await request
+                candidates = self._candidates(context, state, window, slot)
+                if slot_started:
+                    assigned = set(active).union(pending)
+                    active = tuple(code for code in candidates if code not in assigned)
+                    if active:
+                        await data.extend_slot(active)
+                else:
+                    symbols = dict.fromkeys((*candidates, *priority))
+                    for symbol in pending:
+                        symbols.pop(symbol, None)
+                    slot_started = True
+                    active = await data.begin_slot(tuple(symbols), deadline)
+                schedule(active)
         finally:
-            await data.end_slot()
+            if slot_started:
+                await data.end_slot()
         outcomes = Counter(
             t.result() if not t.cancelled() else ScanOutcome.FAILED for t in tasks
         )
@@ -67,6 +85,17 @@ class MarketScanner:
             f"跳过:{outcomes[ScanOutcome.SKIPPED]} 无行情:{outcomes[ScanOutcome.NO_DATA]} "
             f"待确认:{outcomes[ScanOutcome.PENDING]} 失败:{outcomes[ScanOutcome.FAILED]}"
         )
+
+    def _candidates(self, context, state, window, slot):
+        if context.exit_only:
+            return ()
+        if self.window_id != window:
+            pool = self.strategy.scan_candidates(state)
+            if pool is None:
+                return ()
+            self.snapshot = tuple(sorted(pool))
+            self.window_id = window
+        return self.snapshot[slot :: self.BATCH_SLOT_COUNT]
 
     async def _process_slot_symbol(self, symbol, context, process):
         outcome = await process(symbol, context)

@@ -24,6 +24,7 @@ class MarketContext:
     end_date: str | None = None
     exit_only: bool = False
     calendar_request: asyncio.Task | None = None
+    universe_request: asyncio.Task[bool] | None = None
 
     @property
     def trading_day(self) -> int:
@@ -40,6 +41,9 @@ class MarketData(ABC):
 
     async def begin_slot(self, symbols, deadline):
         return tuple(symbols)
+
+    async def extend_slot(self, symbols):
+        """向本轮已有的行情批次加入刚恢复的普通候选。"""
 
     async def end_slot(self):
         return None
@@ -70,6 +74,11 @@ class TradeExecutor(ABC):
         self, order: PreparedOrder, prior: VerifiedHolding | None
     ) -> PreparedOrder | None:
         return None
+
+    def quote_still_valid(
+        self, intent: TradeIntent, signal: OrderSignal | None
+    ) -> bool:
+        return False
 
     def signal_still_valid(
         self, intent: TradeIntent, signal: OrderSignal | None

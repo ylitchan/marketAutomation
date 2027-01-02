@@ -1,6 +1,8 @@
 import asyncio
+import concurrent.futures
 import datetime
 import tempfile
+import threading
 import unittest
 from dataclasses import replace
 from decimal import Decimal
@@ -256,6 +258,471 @@ class ExecutionTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIsNone(result.executed_quantity)
                 self.assertEqual(result.quantity, order.quantity)
 
+    async def test_metadata_retry_scans_recovered_slot_without_rechecking_account(self):
+        self.state.apply(StatePatch(positions=((SYMBOL, None),)))
+        info = self.gateway.market_client.rest_api.exchange_information
+        contracts = [
+            {
+                "symbol": f"S{i}USDT",
+                "status": "TRADING",
+                "quoteAsset": "USDT",
+                "quantityPrecision": 2,
+            }
+            for i in reversed(range(10))
+        ]
+        info.side_effect = [TimeoutError(), {"symbols": contracts}]
+        self.data.begin_slot = AsyncMock(side_effect=lambda symbols, deadline: symbols)
+        process = AsyncMock(return_value=ScanOutcome.PROCESSED)
+        for minute in range(3):
+            await self.engine.scanner.scan(
+                NOW + datetime.timedelta(minutes=minute), 1, process
+            )
+            if minute == 0:
+                process.assert_not_awaited()
+        self.assertEqual(
+            [call.args[0] for call in process.await_args_list],
+            ["S1USDT", "S6USDT", "S2USDT", "S7USDT"],
+        )
+        self.assertEqual(info.call_count, 2)
+        self.api.query_um_position_information.assert_called_once()
+
+    async def test_empty_universe_retries_through_invalid_and_inactive_contracts(self):
+        info = self.gateway.market_client.rest_api.exchange_information
+        inactive = {
+            "symbol": SYMBOL,
+            "quoteAsset": "USDT",
+            "status": "BREAK",
+            "quantityPrecision": 2,
+        }
+        info.side_effect = [
+            {"symbols": None},
+            {"symbols": []},
+            {"symbols": [inactive]},
+            {"symbols": [inactive | {"status": "TRADING"}]},
+        ]
+        self.api.query_um_position_information.side_effect = [TimeoutError(), []]
+        for minute in range(5):
+            now = NOW + datetime.timedelta(minutes=minute)
+            _, patch = await self.engine.strategy.prepare_cycle(
+                now, self.state.snapshot()
+            )
+            self.state.apply(patch)
+            self.assertEqual(SYMBOL in self.state.snapshot().positions, minute == 0)
+            self.assertEqual(self.data.universe(), () if minute < 3 else (SYMBOL,))
+            if minute == 2:
+                self.assertEqual(self.data.precision(SYMBOL), Decimal("0.01"))
+        self.assertEqual(info.call_count, 4)
+        self.assertEqual(self.api.query_um_position_information.call_count, 2)
+
+    async def test_daily_metadata_failure_keeps_pool_and_retries_only_failed_account(
+        self,
+    ):
+        info = self.gateway.market_client.rest_api.exchange_information
+        contract = {
+            "symbol": SYMBOL,
+            "status": "TRADING",
+            "quoteAsset": "USDT",
+            "quantityPrecision": 2,
+        }
+        info.side_effect = [{"symbols": [contract]}, TimeoutError()]
+        self.api.query_um_position_information.side_effect = [[], TimeoutError(), []]
+        self.assertTrue(await self.data.bootstrap(NOW))
+        daily = NOW + datetime.timedelta(days=1)
+        self.assertFalse(await self.data.refresh(daily))
+        for minute in (1, 2):
+            await self.data.bootstrap(daily + datetime.timedelta(minutes=minute))
+        self.assertEqual(self.data.universe(), (SYMBOL,))
+        self.assertEqual(self.data.precision(SYMBOL), Decimal("0.01"))
+        self.assertEqual(info.call_count, 2)
+        self.assertEqual(self.api.query_um_position_information.call_count, 3)
+
+    async def test_slow_metadata_retry_does_not_block_original_order_check(self):
+        self.state.remember_order(self.order, durable=True)
+        info = self.gateway.market_client.rest_api.exchange_information
+        info.side_effect = TimeoutError()
+        await self.engine.run_market_cycle(NOW)
+        self.assertIsNotNone(self.state.pending_order(SYMBOL))
+        self.api.query_um_order.assert_called_once()
+        release = asyncio.Event()
+        slow = asyncio.Event()
+        verified = asyncio.Event()
+
+        async def pending_first(fn, **kwargs):
+            if fn is info:
+                slow.set()
+                await release.wait()
+                raise TimeoutError
+            result = fn(**kwargs)
+            if (
+                fn is self.api.query_um_position_information
+                and kwargs.get("symbol") == SYMBOL
+            ):
+                verified.set()
+            return result
+
+        self.gateway.call.side_effect = pending_first
+        cycle = asyncio.create_task(
+            self.engine.run_market_cycle(NOW + datetime.timedelta(minutes=1))
+        )
+        try:
+            await asyncio.wait_for(slow.wait(), 2)
+            await asyncio.wait_for(verified.wait(), 2)
+        finally:
+            release.set()
+            await cycle
+        self.assertIsNone(self.reload().pending_order(SYMBOL))
+        self.api.query_all_current_um_open_orders.assert_called_once()
+        self.api.query_all_current_um_open_algo_orders.assert_called_once()
+        self.assertEqual(self.api.query_um_order.call_count, 2)
+        self.api.new_um_order.assert_not_called()
+        self.notifications.send.assert_not_awaited()
+
+    async def test_metadata_retry_leaves_gateway_capacity_for_pending_orders(self):
+        pool = concurrent.futures.ThreadPoolExecutor(
+            max_workers=self.engine.MAX_CONCURRENT_REQUESTS
+        )
+        asyncio.get_running_loop().set_default_executor(pool)
+        self.addCleanup(pool.shutdown)
+        del self.gateway.call
+        self.addAsyncCleanup(self.data.close)
+        self.gateway.diagnostics.report = Mock()
+        self.state.apply(StatePatch(positions=((SYMBOL, None),)))
+        symbols = [f"S{i}" for i in range(self.engine.MAX_CONCURRENT_REQUESTS)]
+        for code in symbols:
+            intent = replace(self.order.intent, symbol=code)
+            self.state.remember_order(
+                replace(self.order, intent=intent, client_order_id=f"at-{code}")
+            )
+        info = self.gateway.market_client.rest_api.exchange_information
+        info.side_effect = TimeoutError()
+        self.api.query_um_position_information.return_value = [
+            {"symbol": "OTHER", "positionSide": "LONG", "positionAmt": "invalid"}
+        ]
+        await self.engine.run_market_cycle(NOW)
+        release = threading.Event()
+        seen = set()
+        loop = asyncio.get_running_loop()
+        all_started = asyncio.Event()
+
+        def started(symbol):
+            seen.add(symbol)
+            if len(seen) == len(symbols):
+                all_started.set()
+
+        def wait_info():
+            release.wait(5)
+            raise TimeoutError
+
+        def wait_query(symbol, **kwargs):
+            loop.call_soon_threadsafe(started, symbol)
+            release.wait(5)
+            return {"status": "NEW"}
+
+        info.side_effect = wait_info
+        self.api.query_um_order.side_effect = wait_query
+        cycle = asyncio.create_task(
+            self.engine.run_market_cycle(NOW + datetime.timedelta(minutes=1))
+        )
+        try:
+            await asyncio.wait_for(all_started.wait(), 2)
+        finally:
+            release.set()
+            await cycle
+        self.assertCountEqual(seen, symbols)
+        self.assertEqual(info.call_count, 2)
+        self.assertCountEqual(self.state.pending_symbols(), symbols)
+        self.api.new_um_order.assert_not_called()
+
+    async def test_held_symbol_processed_before_slow_pool_retry_and_not_rescanned(self):
+        info = self.gateway.market_client.rest_api.exchange_information
+        self.api.query_um_position_information.return_value = [
+            {
+                "symbol": SYMBOL,
+                "positionSide": "LONG",
+                "positionAmt": "1",
+                "entryPrice": "100",
+            }
+        ]
+        info.side_effect = TimeoutError()
+        await self.engine.strategy.prepare_cycle(NOW, self.state.snapshot())
+        started = asyncio.Event()
+        release = asyncio.Event()
+        managed = asyncio.Event()
+        subscribed = asyncio.Event()
+        observed = []
+
+        async def slow(fn, **kwargs):
+            if fn is info:
+                started.set()
+                await release.wait()
+                return {
+                    "symbols": [
+                        {
+                            "symbol": code,
+                            "status": "TRADING",
+                            "quoteAsset": "USDT",
+                            "quantityPrecision": 2,
+                        }
+                        for code in ("AAA", SYMBOL, "Z1", "Z2", "Z3", "Z4", "Z5")
+                    ]
+                }
+            return fn(**kwargs)
+
+        async def process(symbol, context):
+            observed.append(symbol)
+            if symbol == SYMBOL:
+                await asyncio.wait_for(subscribed.wait(), 3)
+                managed.set()
+            return ScanOutcome.PROCESSED
+
+        self.gateway.call.side_effect = slow
+        stream = Mock(
+            disconnected=asyncio.Event(),
+            open=AsyncMock(),
+            subscribe_batch=AsyncMock(),
+            unsubscribe_batch=AsyncMock(),
+            finish=AsyncMock(),
+        )
+        stream.subscribe_batch.side_effect = lambda symbols: subscribed.set()
+        self.enterContext(
+            patch(
+                "trading.markets.binance.data.BinanceKlineStream", return_value=stream
+            )
+        )
+        self.addAsyncCleanup(self.data.close)
+        cycle = asyncio.create_task(
+            self.engine.scanner.scan(NOW + datetime.timedelta(minutes=1), 1, process)
+        )
+        try:
+            await asyncio.wait_for(started.wait(), 2)
+            await asyncio.wait_for(managed.wait(), 2)
+        finally:
+            release.set()
+            await cycle
+        self.assertEqual(observed, [SYMBOL, "Z5"])
+        self.assertEqual(
+            [call.args[0] for call in stream.subscribe_batch.await_args_list],
+            [[SYMBOL], ["Z5"]],
+        )
+        self.api.query_um_position_information.assert_called_once()
+
+    async def test_partial_profit_waits_for_grid_without_blocking_a_stop(self):
+        from tests.fixtures.history import bars
+
+        profits = [f"A{i}" for i in range(self.engine.MAX_CONCURRENT_REQUESTS)]
+        symbols = [*profits, SYMBOL]
+        self.state.apply(
+            StatePatch(
+                positions=tuple(
+                    (
+                        code,
+                        self.held.model_copy(
+                            update={"name": code, "position_id": code, "tp_count": 0}
+                        ),
+                    )
+                    for code in symbols
+                )
+            )
+        )
+        self.api.query_um_position_information.return_value = [
+            {
+                "symbol": code,
+                "positionSide": "LONG",
+                "positionAmt": "0.55",
+                "entryPrice": "100",
+            }
+            for code in symbols
+        ]
+        self.data.begin_slot = AsyncMock(
+            side_effect=lambda names, deadline: sorted(names)
+        )
+        self.data.wait_ready = AsyncMock(return_value=True)
+        self.data.fetch_bars = AsyncMock(
+            side_effect=lambda code, _: bars(84 if code == SYMBOL else 116)
+        )
+        self.gateway.position_amount = AsyncMock(return_value=(0.55, 100))
+        stopped = asyncio.Event()
+        rules = asyncio.Event()
+        sent = []
+
+        async def submit(order, *args, **kwargs):
+            sent.append((order.intent.symbol, order.quantity))
+            if order.intent.symbol == SYMBOL:
+                stopped.set()
+            return ExecutionResult(ExecutionStatus.FAILED)
+
+        async def fetch(method, **kwargs):
+            if method is self.gateway.market_client.rest_api.exchange_information:
+                await rules.wait()
+                return {
+                    "symbols": [
+                        {
+                            "symbol": code,
+                            "status": "TRADING",
+                            "quoteAsset": "USDT",
+                            "quantityPrecision": 2,
+                            "filters": [{"filterType": "LOT_SIZE", "stepSize": "0.05"}],
+                        }
+                        for code in symbols
+                    ]
+                }
+            return method(**kwargs)
+
+        self.gateway.call.side_effect = fetch
+        self.executor.submit_checked = AsyncMock(side_effect=submit)
+        cycle = asyncio.create_task(self.engine.run_market_cycle(NOW))
+        try:
+            await asyncio.wait_for(stopped.wait(), 2)
+            self.assertEqual(sent, [(SYMBOL, 0.55)])
+        finally:
+            rules.set()
+            await cycle
+        self.assertCountEqual(sent[1:], [(code, 0.35) for code in profits])
+        self.assertFalse(self.state.pending_symbols())
+        self.api.new_um_order.assert_not_called()
+
+    async def test_late_rules_do_not_submit_a_profit_after_price_falls(self):
+        from tests.fixtures.history import bars
+
+        self.state.apply(
+            StatePatch(
+                positions=((SYMBOL, self.held.model_copy(update={"tp_count": 0})),)
+            )
+        )
+        self.api.query_um_position_information.return_value = [
+            {
+                "symbol": SYMBOL,
+                "positionSide": "LONG",
+                "positionAmt": "0.55",
+                "entryPrice": "100",
+            }
+        ]
+        self.data.begin_slot = AsyncMock(side_effect=lambda names, deadline: names)
+        self.data.wait_ready = AsyncMock(return_value=True)
+        self.data.fetch_bars = AsyncMock(side_effect=[bars(116, 12), bars(84, 13)])
+        self.executor.submit_checked = AsyncMock(
+            return_value=ExecutionResult(ExecutionStatus.FAILED)
+        )
+        quote_used = asyncio.Event()
+        manage = self.engine.strategy.manage_position
+
+        async def evaluate(*args):
+            result = await manage(*args)
+            quote_used.set()
+            return result
+
+        async def fetch(method, **kwargs):
+            if method is self.gateway.market_client.rest_api.exchange_information:
+                await quote_used.wait()
+                return {
+                    "symbols": [
+                        {
+                            "symbol": SYMBOL,
+                            "status": "TRADING",
+                            "quoteAsset": "USDT",
+                            "quantityPrecision": 2,
+                        }
+                    ]
+                }
+            return method(**kwargs)
+
+        self.engine.strategy.manage_position = evaluate
+        self.gateway.call.side_effect = fetch
+        self.state.history.enqueue_check = Mock()
+        self.state.apply = Mock(wraps=self.state.apply)
+        await asyncio.wait_for(self.engine.run_market_cycle(NOW), 3)
+        self.assertNotIn(SYMBOL, self.state.snapshot().observations)
+        self.assertFalse(
+            any(call.args[0].observations for call in self.state.apply.call_args_list)
+        )
+        self.state.history.enqueue_check.assert_called_once()
+        self.assertEqual(
+            self.state.history.enqueue_check.call_args.args[0]["price"], 84
+        )
+        self.executor.submit_checked.assert_awaited_once()
+        order = self.executor.submit_checked.await_args.args[0]
+        self.assertEqual((order.intent.price, order.quantity), (84, 0.55))
+        self.assertIsNone(order.intent.take_profit_stage)
+        self.api.new_um_order.assert_not_called()
+
+    async def test_rule_wait_does_not_loosen_tightened_profit_stop(self):
+        from tests.fixtures.history import bars
+
+        self.api.query_um_position_information.return_value = [
+            {
+                "symbol": SYMBOL,
+                "positionSide": "LONG",
+                "positionAmt": "0.55",
+                "entryPrice": "100",
+            }
+        ]
+        self.data.begin_slot = AsyncMock(side_effect=lambda names, deadline: names)
+        self.data.wait_ready = AsyncMock(return_value=True)
+        self.data.fetch_bars = AsyncMock(side_effect=[bars(116), bars(104)])
+        self.data.oi_5m = AsyncMock(return_value=[{"sumOpenInterest": 150}])
+        self.data.oi_history = AsyncMock(return_value=[])
+        self.executor.submit_checked = AsyncMock(
+            return_value=ExecutionResult(ExecutionStatus.FAILED)
+        )
+        priced = asyncio.Event()
+        manage = self.engine.strategy.manage_position
+
+        async def evaluate(*args):
+            result = await manage(*args)
+            priced.set()
+            return result
+
+        async def delayed(method, **kwargs):
+            if method is self.gateway.market_client.rest_api.exchange_information:
+                await priced.wait()
+                raise TimeoutError
+            return method(**kwargs)
+
+        self.engine.strategy.manage_position = evaluate
+        self.gateway.call.side_effect = delayed
+        await asyncio.wait_for(self.engine.run_market_cycle(NOW), 3)
+        self.assertEqual(self.state.position(SYMBOL).stop_loss, 108)
+        self.executor.submit_checked.assert_awaited_once()
+        order = self.executor.submit_checked.await_args.args[0]
+        self.assertEqual((order.intent.price, order.quantity), (104, 0.55))
+        self.assertIsNone(order.intent.take_profit_stage)
+        self.api.new_um_order.assert_not_called()
+
+    async def test_empty_pool_still_processes_holding_recovery_and_pending_order(self):
+        self.state.remember_order(self.order)
+        self.state.apply(
+            StatePatch(
+                positions=(("HELD", self.held.model_copy(update={"name": "HELD"})),)
+            )
+        )
+        positions = [
+            {
+                "symbol": name,
+                "positionSide": "LONG",
+                "positionAmt": "1",
+                "entryPrice": "100",
+            }
+            for name in (SYMBOL, "HELD", "RECOVER")
+        ]
+        self.api.query_um_position_information.return_value = positions
+        info = self.gateway.market_client.rest_api.exchange_information
+        info.side_effect = TimeoutError()
+        self.data.begin_slot = AsyncMock(side_effect=lambda symbols, deadline: symbols)
+        for minute in range(2):
+            process = AsyncMock(return_value=ScanOutcome.PROCESSED)
+            await self.engine.scanner.scan(
+                NOW + datetime.timedelta(minutes=minute), 1, process
+            )
+            self.assertCountEqual(
+                self.data.begin_slot.await_args.args[0], ["HELD", "RECOVER"]
+            )
+            self.assertCountEqual(
+                [call.args[0] for call in process.await_args_list],
+                [SYMBOL, "HELD", "RECOVER"],
+            )
+        self.assertEqual(info.call_count, 2)
+        self.api.query_um_position_information.assert_called_once()
+
     async def test_unrelated_bad_account_row_does_not_block_known_recovery(self):
         other = {
             "symbol": "OTHER",
@@ -283,7 +750,7 @@ class ExecutionTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(SYMBOL, self.state.snapshot().positions)
         self.assertIn("OTHER", self.data.recovery_symbols())
         self.assertEqual(
-            self.gateway.market_client.rest_api.exchange_information.call_count, 1
+            self.gateway.market_client.rest_api.exchange_information.call_count, 2
         )
 
     async def test_failed_bootstrap_account_retries_only_positions_then_stops(self):

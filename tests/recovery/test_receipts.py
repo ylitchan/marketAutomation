@@ -194,7 +194,7 @@ class ReceiptsTests(HistoryCase):
         self.start()
         self.gateway.position_amount.return_value = (1, 101)
         data = BinanceMarketData(self.gateway, Mock())
-        data.cache.bootstrap_attempted = True
+        data.cache.universe = (BN,)
         data.begin_slot = AsyncMock(side_effect=lambda symbols, deadline: symbols)
         data.end_slot = AsyncMock()
         data.fetch_bars = self.data.fetch_bars

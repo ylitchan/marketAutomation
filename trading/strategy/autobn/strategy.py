@@ -47,18 +47,23 @@ class AUTOBN(MarketStrategy):
     async def check_side(self, symbol, position_side, now):
         return await entry.confirm_entry(self.data, symbol, position_side, now)
 
-    async def prepare_cycle(self, now, state):
+    async def prepare_cycle(self, now, state, *, scan_group=None):
         verify = (
             bool(state.pending_holdings)
             or any(held.pending_cost is not None for held in state.positions.values())
             or any(symbol in state.positions for symbol in self.data.recovery_symbols())
         )
-        await self.data.bootstrap(now, verify_positions=verify)
+        context = MarketContext(now)
+        await self.data.bootstrap(
+            now,
+            verify_positions=verify,
+            prefetch=(scan_group, context) if scan_group is not None else None,
+        )
         patch = self.positions_patch(self.data.positions_snapshot(now), state, now)
-        return MarketContext(now), patch
+        return context, patch
 
     def scan_candidates(self, state):
-        return self.data.universe()
+        return self.data.universe() or None
 
     def recovery_candidates(self):
         return self.data.recovery_symbols()

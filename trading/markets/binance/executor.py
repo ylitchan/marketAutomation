@@ -174,6 +174,14 @@ class BinanceExecutor(TradeExecutor):
             self.logger.exception(f"{intent.symbol}交易准备失败")
         return None
 
+    @staticmethod
+    def _close_within_limits(limits, size, price):
+        return (
+            limits.min_qty <= size <= limits.max_qty
+            and size * Decimal(str(price)) <= limits.max_notional
+            and limits.on_grid(size)
+        )
+
     async def _prepare_close(self, intent, on_holding, expected):
         symbol, held = intent.symbol, intent.position
         actual = await self.gateway.position_amount(symbol, held.position_side.value)
@@ -203,11 +211,7 @@ class BinanceExecutor(TradeExecutor):
             if size <= 0:
                 self.logger.warning(f"{symbol} 部分平仓不足一个步长")
                 return None
-        if (
-            not limits.min_qty <= size <= limits.max_qty
-            or size * Decimal(str(intent.price)) > limits.max_notional
-            or not limits.on_grid(size)
-        ):
+        if not self._close_within_limits(limits, size, intent.price):
             self.logger.warning(
                 f"{symbol}平仓数量{size}不符合交易所限制，仍按原量尝试，可能被拒"
             )
@@ -389,14 +393,17 @@ class BinanceExecutor(TradeExecutor):
     def signal_revision(self):
         return self.gateway.clock.signal_revision
 
-    def signal_still_valid(self, intent, signal):
+    def quote_still_valid(self, intent, signal):
         quote = self.market_data.retry_quote(intent.symbol, signal)
-        if quote is None or quote != (
+        return quote is not None and quote == (
             signal.high,
             signal.low,
             intent.price,
             signal.volume,
-        ):
+        )
+
+    def signal_still_valid(self, intent, signal):
+        if not self.quote_still_valid(intent, signal):
             return False
         if (
             intent.kind == ActionKind.ADD
@@ -449,6 +456,19 @@ class BinanceExecutor(TradeExecutor):
         checked = await self.prepare(order.intent, expected_holding=prior)
         if checked is None or checked.no_position:
             return checked
+        if (
+            order.intent.kind == ActionKind.CLOSE
+            and order.intent.ratio == 1
+            and order.quantity_step is None
+            and checked.quantity_step is not None
+            and self._close_within_limits(
+                self._limits(order.intent.symbol),
+                Decimal(str(checked.quantity)),
+                checked.price,
+            )
+        ):
+            # 首次全平未获步长；补齐的规则只用于验证原量，不是新增的委托参数。
+            checked = replace(checked, quantity_step=None)
         if (
             replace(checked, client_order_id=order.client_order_id, signal=order.signal)
             != order

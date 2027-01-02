@@ -1486,7 +1486,8 @@ class AUTOBNSameCycleEntryTests(unittest.IsolatedAsyncioTestCase):
             data.complete_slot_symbol(SYMBOL)
             starting = asyncio.create_task(data.begin_slot((), 1))
             await asyncio.sleep(0)
-            data._subscribed_symbols.update((SYMBOL, "OTHER"))
+            data._subscribed_at_ns.update({SYMBOL: 1, "OTHER": 1})
+            data._active_generation = data._connection_generation
         self.assertEqual(await starting, ("OTHER",))
         stream.unsubscribe_batch.assert_awaited_once_with([SYMBOL])
         await data.end_slot()

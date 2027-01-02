@@ -5,6 +5,8 @@ from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from dataclasses import dataclass
 
+import requests
+
 _logger = logging.getLogger("AutoTrade.BinanceClock")
 _NS_PER_MS = 1_000_000
 _NS_PER_SECOND = 1_000_000_000
@@ -51,6 +53,23 @@ class BinanceClock:
     def at_ms(self, instant_ns: int) -> int:
         return self.read(instant_ns)[0]
 
+    async def _sample_time(self):
+        with suppress(Exception):
+            try:
+                async with asyncio.timeout(1):
+                    data = await self._fetch_time()
+            except TimeoutError, requests.Timeout:
+                return None, "timeout"
+            except ValueError:
+                return None, "invalid_response"
+            server_ms = data.get("serverTime") if isinstance(data, dict) else None
+            if server_ms is None:
+                return None, "missing_server_time"
+            if type(server_ms) is not int or not 10**12 <= server_ms < 10**13:
+                return None, "invalid_server_time"
+            return server_ms, None
+        return None, "request_error"
+
     async def sync(self, *, rejected: int | None = None) -> bool:
         """拒单后只有更新了被拒代次的样本才允许重试。"""
         async with self._lock:
@@ -68,21 +87,16 @@ class BinanceClock:
             if start < self._retry_after_ns:
                 return False
 
-            server_ms = None
-            with suppress(Exception):
-                async with asyncio.timeout(1):
-                    data = await self._fetch_time()
-                if isinstance(data, dict):
-                    server_ms = data.get("serverTime")
+            server_ms, reason = await self._sample_time()
             end = time.monotonic_ns()
             rtt_ns = end - start
-            if (
-                type(server_ms) is not int
-                or not 10**12 <= server_ms < 10**13
-                or not 0 <= rtt_ns <= _NS_PER_SECOND
-            ):
+            if server_ms is None or not 0 <= rtt_ns <= _NS_PER_SECOND:
                 self._retry_after_ns = end + _COOLDOWN_NS
-                _logger.warning("币安校时失败，未更新时钟样本")
+                _logger.warning(
+                    "币安校时失败，未更新时钟样本 reason=%s rtt_ms=%.3f",
+                    reason or "rtt_out_of_range",
+                    rtt_ns / _NS_PER_MS,
+                )
                 return False
 
             # 例行刷新不使在途信号失效；拒单校时或从本机时间恢复时才要求复验。

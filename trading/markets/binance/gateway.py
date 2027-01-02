@@ -3,8 +3,9 @@ import logging
 import os
 import re
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
-from contextvars import ContextVar
+from contextvars import ContextVar, copy_context
 from dataclasses import dataclass
 from types import MappingProxyType
 from urllib.parse import quote_plus, urlsplit
@@ -128,11 +129,19 @@ class BinanceGateway:
         self._signing = _SignedTime(papi_client.rest_api, self.clock)
         session.auth = self._signing
         self._semaphore = asyncio.Semaphore(8)
+        self._exchange_info_lock = asyncio.Lock()
+        # 超时只能取消等待，旧请求尚未退出时还要能执行下一轮查询。
+        self._exchange_workers = ThreadPoolExecutor(
+            max_workers=2, thread_name_prefix="exchange-info"
+        )
         self.diagnostics = BinanceRequestDiagnostics()
         for client, service in ((market_client, "fapi"), (papi_client, "papi")):
             session = client.rest_api._session
             session.hooks.setdefault("response", []).append(self._validate_response)
             self.diagnostics.attach(session, service)
+
+    def close(self):
+        self._exchange_workers.shutdown(wait=False, cancel_futures=True)
 
     def _validate_response(self, response, **kwargs):
         if 300 <= response.status_code < 400:
@@ -184,11 +193,16 @@ class BinanceGateway:
             with self._signing.attempt.set(attempt):
                 return self.diagnostics.invoke(method, *args, **kwargs)
 
+        metadata = method == self.market_client.rest_api.exchange_information
         try:
-            async with self._semaphore:
-                result = await asyncio.wait_for(
-                    asyncio.to_thread(invoke), self.API_TIMEOUT_SECONDS
-                )
+            async with self._exchange_info_lock if metadata else self._semaphore:
+                if metadata:
+                    work = asyncio.get_running_loop().run_in_executor(
+                        self._exchange_workers, copy_context().run, invoke
+                    )
+                else:
+                    work = asyncio.to_thread(invoke)
+                result = await asyncio.wait_for(work, self.API_TIMEOUT_SECONDS)
         except NetworkError:
             # SDK 会把完整请求地址带入网络异常，不能向日志传播。
             raise NetworkError("币安网络请求失败") from None

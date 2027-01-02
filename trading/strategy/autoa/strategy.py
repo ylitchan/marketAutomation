@@ -30,7 +30,7 @@ class AUTOA(MarketStrategy):
     async def manage_position(self, symbol, bars, state, context):
         return management.manage_stock(symbol, bars, state, context, self.calculate_atr)
 
-    async def prepare_cycle(self, now, state):
+    async def prepare_cycle(self, now, state, *, scan_group=None):
         return await self.data.context(now), StatePatch()
 
     def scan_candidates(self, state):

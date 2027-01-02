@@ -123,6 +123,7 @@ class BinanceTimeTests(BinanceTimeCase):
         with self.assertLogs(level="WARNING") as logs:
             self.assertFalse(await self.gateway.clock.sync())
         self.assertEqual(self.exchange.calls, [("GET", TIME)])
+        self.assertIn("reason=timeout", logs.output[0])
         self.assertNotIn("disconnected", str(logs.output))
 
     async def test_no_sensitive_error_in_failed_order_preparation_log(self):
@@ -142,7 +143,9 @@ class BinanceTimeTests(BinanceTimeCase):
         self.exchange.answers["GET", TIME] = [
             (302, {"serverTime": self.exchange.server})
         ]
-        self.assertFalse(await self.gateway.clock.sync())
+        with self.assertLogs("AutoTrade.BinanceClock", level="WARNING") as logs:
+            self.assertFalse(await self.gateway.clock.sync())
+        self.assertIn("reason=invalid_response", logs.output[0])
         self.assertEqual(self.gateway.clock.generation, 0)
 
     async def test_invalid_clock_on_first_scan_can_recover_subscription_next_scan(self):
@@ -213,6 +216,29 @@ class BinanceTimeTests(BinanceTimeCase):
         self.assertEqual([r["equity"] for r in results], [1000] * 5)
         self.assertEqual(self.exchange.calls.count(("GET", TIME)), 2)
         self.assertEqual(self.exchange.calls.count(("GET", ACCOUNT)), 5)
+
+    async def test_recovered_candidate_uses_its_own_subscription_time(self):
+        self.exchange.drift = 0
+        self.assertTrue(await self.gateway.clock.sync())
+        self.data._stream.disconnected = asyncio.Event()
+        self.data._ws_task = asyncio.current_task()
+        self.data._latest_klines.clear()
+        self.data._active_generation = None
+        await self.data._subscribe_active()
+        stamp = self.gateway.clock.now_ms()
+        self.data._handle_ws_message(
+            {"e": "kline", "s": BN, "E": stamp + 100, "k": self.day_bar()}, 1
+        )
+        added = "NEWUSDT"
+        with patch("trading.markets.binance.data.time") as clock:
+            clock.monotonic_ns.return_value = time.monotonic_ns() + 2_000_000_000
+            await self.data.extend_slot((added,))
+        self.assertIsNotNone(self.data._latest_bar(BN))
+        tick = {"e": "kline", "s": added, "k": self.day_bar() | {"s": added}}
+        self.data._handle_ws_message(tick | {"E": stamp + 500}, 1)
+        self.assertIsNone(self.data._latest_bar(added))
+        self.data._handle_ws_message(tick | {"E": stamp + 3000}, 1)
+        self.assertIsNotNone(self.data._latest_bar(added))
 
     async def test_recalibration_invalidates_event_accepted_before_subscription(self):
         self.exchange.drift = -61000

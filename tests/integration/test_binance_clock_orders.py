@@ -1,3 +1,4 @@
+import asyncio
 import time
 from unittest.mock import AsyncMock, patch
 
@@ -16,6 +17,7 @@ from tests.fixtures.binance_time import (
 )
 from tests.fixtures.history import BN, NOW, held
 from trading.domain.order import ActionKind, OrderSignal, TradeIntent
+from trading.domain.position import PendingHolding
 from trading.domain.state import StatePatch
 from trading.engine.scanner import ScanOutcome
 from trading.markets.base import MarketContext
@@ -898,4 +900,278 @@ class ClockOrderTests(BinanceTimeCase):
         self.exchange.answers["POST", ORDER] = [move]
         await self.stop()
         self.assertEqual(self.rows("market")[0]["oi_5m"]["value"], 50)
+        self.assert_rejected(1)
+
+
+class LateRuleTests(BinanceTimeCase):
+    def setUp(self):
+        super().setUp()
+        self.exchange.drift = 0
+        self.data._stream.unsubscribe_batch = AsyncMock()
+        self.data._stream.finish = AsyncMock()
+        self.addAsyncCleanup(self.data.close)
+        self.data.begin_slot = AsyncMock(return_value=(BN,))
+        self.data.cache.symbols_info.clear()
+        self.data.cache.universe = ()
+        self.ready = asyncio.Event()
+        self.published = asyncio.Event()
+        self.exchange.answers["GET", "/fapi/v1/exchangeInfo"] = [
+            (
+                200,
+                {
+                    "symbols": [
+                        {
+                            "symbol": BN,
+                            "status": "TRADING",
+                            "quoteAsset": "USDT",
+                            "quantityPrecision": 3,
+                            "filters": [{"filterType": "LOT_SIZE", "stepSize": "0.05"}],
+                        }
+                    ]
+                },
+            )
+        ]
+        call = self.gateway.call
+        refresh = self.data.refresh
+
+        async def delayed(method, *args, **kwargs):
+            if method == self.gateway.market_client.rest_api.exchange_information:
+                await self.ready.wait()
+            return await call(method, *args, **kwargs)
+
+        async def publish(*args, **kwargs):
+            result = await refresh(*args, **kwargs)
+            if self.data.universe():
+                self.published.set()
+            return result
+
+        self.gateway.call = delayed
+        self.data.refresh = publish
+
+    async def cycle(self):
+        await asyncio.wait_for(self.engine.run_market_cycle(NOW), 3)
+        self.engine.logger.exception.assert_not_called()
+        self.assertEqual(self.data.universe(), (BN,))
+        self.assertTrue(self.published.is_set())
+        self.assertFalse(self.state.pending_symbols())
+        self.assertEqual(len(self.rows("market")), 1)
+
+    def after_decision(self, change):
+        manage = self.engine.strategy.manage_position
+
+        async def signal(*args):
+            result = await manage(*args)
+            if not self.ready.is_set():
+                await change(result)
+                self.ready.set()
+            return result
+
+        self.engine.strategy.manage_position = signal
+
+    async def profit_turns_down_while_waiting(self, volume, price=99):
+        start = self.exchange.server // DAY * DAY
+        self.data._latest_klines[BN] = (
+            self.exchange.server,
+            (start, 100, 116, 95, 116, 5),
+        )
+        self.data.oi_5m = AsyncMock(return_value=[{"sumOpenInterest": 150}])
+        self.data.oi_history = AsyncMock(return_value=[])
+
+        async def change(result):
+            self.assertIsNotNone(result.intent.take_profit_stage)
+            self.exchange.server += 1
+            self.data._latest_klines[BN] = (
+                self.exchange.server,
+                (start, 100, 116, 95, price, volume),
+            )
+
+        self.after_decision(change)
+        await self.cycle()
+        self.assertEqual(self.rows("market")[0]["price"], price)
+
+    async def test_reversal_becomes_valid_while_waiting_for_rules(self):
+        self.reverse_observation(80, stale=False)
+        await self.profit_turns_down_while_waiting(6)
+        self.assertEqual(
+            [row["action"] for row in self.rows("trades")], ["CLOSE", "OPEN"]
+        )
+        self.assertEqual(self.rows("trades")[0]["close_reason"], "反向信号")
+
+    async def test_expired_observation_cannot_reverse_after_rule_wait(self):
+        self.reverse_observation(80, stale=False)
+        await self.profit_turns_down_while_waiting(30)
+        self.assertNotIn(BN, self.state.snapshot().observations)
+        self.assertFalse(self.exchange.orders)
+        self.assertIn(BN, self.state.snapshot().positions)
+
+    async def reverse_with_late_rules(self, price, *, stale=False):
+        self.tick(99)
+        self.reverse_observation(80, stale=stale)
+
+        def closed(*args, **kwargs):
+            self.tick(price)
+            self.ready.set()
+
+        self.notifications.send.side_effect = closed
+        await self.cycle()
+
+    async def test_late_rules_allow_reversal_only_after_confirmed_exit(self):
+        await self.reverse_with_late_rules(99)
+        self.assertEqual(
+            [row["action"] for row in self.rows("trades")], ["CLOSE", "OPEN"]
+        )
+        self.assertEqual(
+            [p["positionSide"][0] for p in self.exchange.orders], ["LONG", "SHORT"]
+        )
+
+    async def test_late_rules_must_not_reopen_on_changed_reversal(self):
+        await self.reverse_with_late_rules(101)
+        self.assert_closed(1)
+        self.assertNotIn(("GET", ACCOUNT), self.exchange.calls)
+
+    async def rules_during_close(self, price):
+        self.tick(99)
+        self.reverse_observation(80, stale=True)
+        prepare = self.engine.executor.prepare
+
+        async def close(intent, **kwargs):
+            if intent.kind == ActionKind.CLOSE:
+                self.ready.set()
+                await self.published.wait()
+                self.tick(price)
+            return await prepare(intent, **kwargs)
+
+        self.engine.executor.prepare = close
+        await self.cycle()
+        self.assertEqual(self.gateway.clock.signal_revision, 0)
+
+    async def test_delayed_oi_remains_eligible_when_rules_arrive_during_close(self):
+        await self.rules_during_close(99)
+        self.assertEqual([r["action"] for r in self.rows("trades")], ["CLOSE", "OPEN"])
+
+    async def test_rule_arrival_during_close_does_not_authorize_changed_quote(self):
+        await self.rules_during_close(101)
+        self.assert_closed(1)
+        self.assertNotIn(("GET", ACCOUNT), self.exchange.calls)
+
+    async def test_metadata_wait_does_not_require_current_oi_for_normal_reversal(self):
+        await self.reverse_with_late_rules(99, stale=True)
+        self.assertEqual([r["action"] for r in self.rows("trades")], ["CLOSE", "OPEN"])
+
+    async def test_time_correction_still_rejects_delayed_reversal_oi(self):
+        self.exchange.answers["POST", ORDER] = [REJECT]
+        self.tick(99)
+        self.reverse_observation(80, stale=True)
+        prepare = self.engine.executor.prepare
+
+        async def close(intent, **kwargs):
+            self.ready.set()
+            await self.published.wait()
+            return await prepare(intent, **kwargs)
+
+        self.engine.executor.prepare = close
+        await self.cycle()
+        self.assert_rejected(1)
+        self.assertNotEqual(self.gateway.clock.signal_revision, 0)
+
+    async def test_clock_recovery_while_waiting_cannot_turn_add_into_oi_close(self):
+        self.exchange.positions[0]["entryPrice"] = "110"
+        self.seed(held(entry_price=110, stop_loss=90))
+        self.tick(96)
+        self.exchange.drift = -20_000
+        self.exchange.answers["GET", TIME] = [(200, {})]
+        boundary = self.exchange.server // 300_000 * 300_000
+        oi = {"timestamp": boundary, "sumOpenInterest": 50}
+        self.exchange.answers["GET", "/futures/data/openInterestHist"] = [(200, [oi])]
+        with patch("trading.markets.binance.clock.time") as clock:
+            clock.monotonic_ns.return_value = time.monotonic_ns()
+            clock.time.side_effect = lambda: (
+                (self.exchange.server + self.exchange.drift) / 1000
+            )
+
+            async def correct(result):
+                self.assertEqual(result.intent.kind, ActionKind.ADD)
+                self.assertEqual(result.inputs.oi_5m, "unavailable")
+                self.exchange.server += 6000
+                clock.monotonic_ns.return_value += 6_000_000_000
+                self.assertTrue(await self.gateway.clock.sync())
+
+            self.after_decision(correct)
+            await self.cycle()
+            self.assertEqual(self.gateway.clock.signal_revision, 1)
+            self.assert_rejected(0)
+            self.assertEqual(self.rows("market")[0]["intent"], "ADD")
+            self.assertEqual(self.data.cached_current_oi(BN), 50)
+            del self.data.begin_slot
+            self.data._stream.disconnected = asyncio.Event()
+            await self.data.begin_slot((BN,), time.monotonic() + 55)
+            self.exchange.server += 100
+            clock.monotonic_ns.return_value += 100_000_000
+            self.tick(96)
+            self.assertEqual(await self.process(), ScanOutcome.PROCESSED)
+            await self.flush()
+            self.assert_closed(1)
+            self.assertEqual(self.rows("trades")[0]["close_reason"], "OI止损")
+
+    async def test_resumed_exit_uses_latest_observation_for_cooldown(self):
+        original = held(tp_count=1, take_profit=110, stop_loss=90)
+        self.state.commit_fill(
+            BN,
+            None,
+            None,
+            None,
+            durable=False,
+            clear_position=False,
+            pending_holding=PendingHolding(action="CLOSE", position=original),
+            verified_holding=None,
+        )
+        self.data.require_position_recovery(BN)
+        self.exchange.answers["GET", POSITIONS] = [requests.Timeout("offline")]
+        self.data.positions_for_recovery = AsyncMock(
+            wraps=self.data.positions_for_recovery
+        )
+        await self.profit_turns_down_while_waiting(30, 104)
+        self.assert_closed(1)
+        self.data.positions_for_recovery.assert_awaited_once_with(BN)
+        self.assertTrue(self.rows("market")[0]["exit_only"])
+        self.assertEqual(self.rows("trades")[0]["position_id"], original.position_id)
+        obs = self.state.snapshot().observations.get(BN)
+        self.assertIsNotNone(obs)
+        self.assertTrue(obs.is_reopen_cooldown_active(NOW.timestamp() + 300))
+        self.assertEqual(obs.earliest_open_timestamp, NOW.timestamp() + 86400)
+
+    async def stop_rejected_before_rules(self, *, changed=False):
+        self.exchange.answers["POST", ORDER] = [REJECT]
+        retry = self.engine.executor.prepare_retry
+
+        async def revalidate(order, prior):
+            self.assertIsNone(order.quantity_step)
+            self.ready.set()
+            await self.published.wait()
+            if changed:
+                self.exchange.positions[0]["positionAmt"] = "1"
+            return await retry(order, prior)
+
+        self.engine.executor.prepare_retry = revalidate
+        await self.cycle()
+        self.assertEqual(self.exchange.calls.count(("GET", TIME)), 2)
+
+    async def test_stop_retry_keeps_client_id_when_only_step_arrives(self):
+        await self.stop_rejected_before_rules()
+        self.assert_closed(2)
+
+    async def test_stop_retry_still_denied_when_amount_changed_with_step(self):
+        await self.stop_rejected_before_rules(changed=True)
+        self.assert_rejected(1)
+
+    async def test_stop_retry_uses_the_late_grid_without_rounding_the_position(self):
+        self.exchange.positions[0]["positionAmt"] = "0.53"
+        await self.stop_rejected_before_rules()
+        self.assert_rejected(1)
+        self.assertEqual(self.exchange.orders[0]["quantity"], ["0.53"])
+
+    async def test_stop_retry_respects_late_maximum(self):
+        _, response = self.exchange.answers["GET", "/fapi/v1/exchangeInfo"][0]
+        response["symbols"][0]["filters"][0]["maxQty"] = "1.50"
+        await self.stop_rejected_before_rules()
         self.assert_rejected(1)

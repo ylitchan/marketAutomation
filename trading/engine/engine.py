@@ -3,7 +3,9 @@
 import asyncio
 import atexit
 import time
+from contextlib import AsyncExitStack
 from dataclasses import replace
+from types import MappingProxyType
 from uuid import uuid4
 
 from trading.clock import market_time
@@ -92,12 +94,17 @@ class TradingEngine:
             # 等待WS不占用交易/历史请求并发名额，避免慢标的挡住已就绪标的。
             if not await self.strategy.data.wait_ready(symbol):
                 return ScanOutcome.NO_DATA
-            async with self._semaphore:
-                revision = self.executor.signal_revision
-                bars = await self.strategy.data.fetch_bars(symbol, context)
-                if not bars:
-                    return ScanOutcome.NO_DATA
-                return await self._trade_bars(symbol, bars, context, revision)
+            rules = context.universe_request
+            if (
+                rules is not None
+                and not rules.done()
+                and symbol not in prior.positions
+                and symbol not in self.strategy.recovery_candidates()
+            ):
+                await asyncio.shield(rules)
+            async with AsyncExitStack() as slot:
+                await slot.enter_async_context(self._semaphore)
+                return await self._trade_bars(symbol, context, slot)
         except InsufficientKlineHistory as error:
             self.logger.info(str(error))
             return ScanOutcome.SKIPPED
@@ -107,52 +114,123 @@ class TradingEngine:
         finally:
             request_scope.reset(diagnostic_scope)
 
-    async def _trade_bars(self, symbol, bars, context, revision):
-        strategy, store = self.strategy, self.state
-        before = store.snapshot()
-        unavailable = False
+    async def _observe(self, symbol, bars, state, context, *, preview):
         try:
-            patch = await strategy.maintain_observation(symbol, bars, before, context)
-            store.apply(patch)
+            patch = await self.strategy.maintain_observation(
+                symbol, bars, state, context
+            )
+            if preview:
+                if not patch.observations:
+                    return state, patch
+                # 规则返回时行情可能变化，旧报价的观察不能提前覆盖冷却或方向。
+                observations = dict(state.observations)
+                for code, obs in patch.observations:
+                    if obs is None:
+                        observations.pop(code, None)
+                    else:
+                        observations[code] = obs
+                return replace(
+                    state, observations=MappingProxyType(observations)
+                ), patch
+            self.state.apply(patch)
+            return self.state.snapshot(), patch
         except Exception:
-            if symbol not in before.positions:
+            if symbol not in state.positions:
                 raise
             self.logger.exception(f"{symbol}观察维护失败，继续原持仓管理")
-            unavailable = True
+            return state, None
 
-        async def decide(evaluate, snapshot):
-            decision = await evaluate(symbol, bars, snapshot, context)
-            store.apply(decision.patch)
-            return decision
+    async def _trade_bars(self, symbol, context, slot):
+        strategy, store = self.strategy, self.state
+        rules = context.universe_request
 
+        async def wait_for_rules():
+            if not rules.done():
+                await slot.aclose()
+                await asyncio.shield(rules)
+                await slot.enter_async_context(self._semaphore)
+
+        revision = self.executor.signal_revision
+        bars = await strategy.data.fetch_bars(symbol, context)
+        if not bars:
+            return ScanOutcome.NO_DATA
+        waiting = rules is not None and not rules.done()
         state = store.snapshot()
         held = state.positions.get(symbol)
+        preview = waiting and (held is not None or symbol in state.pending_holdings)
+        view, observed = await self._observe(
+            symbol, bars, state, context, preview=preview
+        )
+        unavailable = observed is None
         reverse = confirmation = None
+        resumed = False
         if held is None:
-            decision = await decide(strategy.evaluate_signal, state)
+            decision = await strategy.evaluate_signal(symbol, bars, view, context)
+            if preview and not decision.patch.positions and observed is not None:
+                store.apply(observed)
+            store.apply(decision.patch)
             if decision.patch.positions:
                 held = store.position(symbol)
             if held is not None:
                 store.remember_recovery(symbol, held)
-                if symbol in state.pending_holdings:
+                resumed = symbol in view.pending_holdings
+                if resumed:
                     # 已确认余仓，先用原保护检查退出；恢复当轮不能增加敞口。
-                    resumed = replace(state, positions={symbol: held})
-                    decision = await decide(strategy.manage_position, resumed)
-        else:
-            if not unavailable:
-                try:
-                    decision = await decide(strategy.reversal_signal, state)
-                    confirmation = decision.confirmation
-                    unavailable = (
-                        confirmation is not None and confirmation.confirmed is None
-                    )
-                    reverse = decision.intent
-                except Exception:
-                    self.logger.exception(f"{symbol}反向信号确认失败，继续原持仓管理")
-                    unavailable = True
-                    confirmation = None
-            if reverse is None:
-                decision = await decide(strategy.manage_position, state)
+                    view = replace(view, positions={symbol: held})
+
+        if symbol in state.positions or resumed:
+            for _ in range(2):
+                if not resumed and not unavailable:
+                    try:
+                        decision = await strategy.reversal_signal(
+                            symbol, bars, view, context
+                        )
+                        store.apply(decision.patch)
+                        confirmation = decision.confirmation
+                        unavailable = (
+                            confirmation is not None and confirmation.confirmed is None
+                        )
+                        reverse = decision.intent
+                    except Exception:
+                        self.logger.exception(
+                            f"{symbol}反向信号确认失败，继续原持仓管理"
+                        )
+                        unavailable = True
+                        confirmation = None
+                if reverse is not None:
+                    break
+                decision = await strategy.manage_position(symbol, bars, view, context)
+                store.apply(decision.patch)
+                action = decision.intent
+                if (
+                    not waiting
+                    or action is None
+                    or (action.kind == ActionKind.CLOSE and action.ratio == 1)
+                ):
+                    break
+                await wait_for_rules()
+                waiting = False
+                latest = await strategy.data.fetch_bars(symbol, context)
+                if not latest:
+                    return ScanOutcome.NO_DATA
+                # 校时只复验原加仓意图，不把重新生效的持仓量读数改判为本轮平仓。
+                if latest == bars or (
+                    action.kind == ActionKind.ADD
+                    and revision != self.executor.signal_revision
+                ):
+                    break
+                bars = latest
+                held = store.position(symbol)
+                view, observed = await self._observe(
+                    symbol,
+                    bars,
+                    replace(state, positions={symbol: held}),
+                    context,
+                    preview=True,
+                )
+                unavailable = observed is None
+            if preview and observed is not None and observed.observations:
+                store.apply(observed)
 
         intent = decision.intent
         if reverse is not None:
@@ -184,6 +262,10 @@ class TradingEngine:
         if store.pending_order(symbol) is not None:
             return ScanOutcome.PENDING
         if reverse is not None and executed and store.position(symbol) is None:
+            if waiting:
+                await wait_for_rules()
+                if not self.executor.quote_still_valid(reverse, signal):
+                    return ScanOutcome.PROCESSED
             await self.execute_action(
                 reverse, context, signal=signal, revision=revision
             )
