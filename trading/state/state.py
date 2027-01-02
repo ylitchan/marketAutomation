@@ -20,11 +20,34 @@ from trading.history.records import record_position, validated_trade
 from trading.history.writer import TradeHistory
 from trading.state.journal import OrderJournal
 from trading.state.simulation import (
-    SimulatedFill,
+    check_stock_fill,
     check_stock_observation,
     check_stock_snapshot,
 )
-from trading.state.snapshot import SnapshotCodec, read_snapshot, replace_snapshot
+from trading.state.snapshot import (
+    SnapshotCodec,
+    dump_observation,
+    read_observation,
+    read_snapshot,
+    replace_snapshot,
+)
+
+
+def _recovery_row(symbol, side, position_id):
+    return {"symbol": symbol, "side": side, "position_id": position_id}
+
+
+def _settlement_patch(symbol, position, observation):
+    return StatePatch(
+        positions=((symbol, position),), observations=((symbol, observation),)
+    )
+
+
+def _set_or_remove(rows, symbol, value):
+    if value is None:
+        rows.pop(symbol, None)
+    else:
+        rows[symbol] = value
 
 
 class TradingState:
@@ -32,6 +55,7 @@ class TradingState:
 
     def __init__(self, market, filename):
         self.market = market
+        self._logger = logging.getLogger(market)
         self.filename = os.path.abspath(os.fspath(filename))
         self.history = TradeHistory(market, self.filename)
         self._loaded = False
@@ -43,26 +67,24 @@ class TradingState:
         self._pending_holdings: dict[str, PendingHolding] = {}
         self._recovery_ids = {}
         self._unsaved_symbols = set()
+        self._changed_positions: set[str] = set()
         self._codec = SnapshotCodec(market)
         self.journal = OrderJournal(market, self.filename)
 
     def snapshot(self):
+        pending_sides = {}
+        for symbol, order in self._pending.items():
+            if order.position_ended:
+                continue
+            active = self._positions.get(symbol)
+            intended = order.intent.position
+            if active is None or active.position_id == intended.position_id:
+                pending_sides[symbol] = intended.position_side
         return StateSnapshot(
             MappingProxyType(self._positions.copy()),
             MappingProxyType(self._observations.copy()),
             MappingProxyType(self._recovery_ids.copy()),
-            MappingProxyType(
-                {
-                    symbol: order.intent.position.position_side
-                    for symbol, order in self._pending.items()
-                    if not order.position_ended
-                    and (
-                        symbol not in self._positions
-                        or self._positions[symbol].position_id
-                        == order.intent.position.position_id
-                    )
-                }
-            ),
+            MappingProxyType(pending_sides),
             MappingProxyType(self._pending_holdings.copy()),
         )
 
@@ -72,36 +94,23 @@ class TradingState:
             (patch.positions, self._position_type),
             (patch.observations, Observation),
         ):
-            if any(
-                value is not None and not isinstance(value, expected)
-                for _, value in updates
-            ):
-                raise TypeError("状态变更类型错误")
-        verified = patch.confirmed_flat + tuple(k for k, _ in patch.verified_held)
+            for _, value in updates:
+                if value is not None and not isinstance(value, expected):
+                    raise TypeError("状态变更类型错误")
+        verified = patch.confirmed_flat or patch.verified_held
         if verified:
             try:
-                self._append_order_event(
-                    {
-                        "type": "account",
-                        "symbols": patch.confirmed_flat,
-                        "verified_held": {
-                            k: v.model_dump() for k, v in patch.verified_held
-                        },
-                        "positions": {
-                            symbol: self._codec.encode_position(position)
-                            if position
-                            else None
-                            for symbol, position in patch.positions
-                        },
-                        "observations": {
-                            symbol: obs.model_dump(mode="json") if obs else None
-                            for symbol, obs in patch.observations
-                        },
-                    }
-                )
-            except OSError:
-                self._unsaved_symbols.update(verified)
-                logging.getLogger(self.market).exception("核仓事件写入失败，改存快照")
+                self._append_order_event(self._codec.encode_account(patch))
+            except OSError, ValueError, TypeError, OverflowError:
+                self._unsaved_symbols.update(symbol for symbol, _ in patch.positions)
+                self._unsaved_symbols.update(patch.confirmed_flat)
+                self._unsaved_symbols.update(k for k, _ in patch.verified_held)
+                self._logger.exception("核仓事件写入失败，改存快照")
+        else:
+            for symbol, held in patch.positions:
+                previous = self._positions.get(symbol)
+                if previous is not None and held is not None and held != previous:
+                    self._changed_positions.add(symbol)
         self._apply_patch(patch)
         if verified:
             self.retry_snapshot()
@@ -111,54 +120,52 @@ class TradingState:
             if held is None:
                 self._positions.pop(symbol, None)
                 continue
-            if (
-                self._recovery_ids
-                and self._recovery_ids.get((symbol, held.position_side))
-                != held.position_id
-            ):
+            key = symbol, held.position_side
+            if self._recovery_ids and self._recovery_ids.get(key) != held.position_id:
                 self._forget_recovery(symbol)
             waiting = self._pending_holdings.get(symbol)
             if waiting is not None and waiting.position.position_id != held.position_id:
                 self._pending_holdings.pop(symbol)
             self._positions[symbol] = held
         for symbol, obs in patch.observations:
-            if obs is None:
-                self._observations.pop(symbol, None)
-            else:
-                self._observations[symbol] = obs
+            _set_or_remove(self._observations, symbol, obs)
         for symbol, evidence in patch.verified_held:
-            order = self._pending.get(symbol)
-            if (
-                order
-                and not order.position_ended
-                and (
-                    order.receipt
-                    or order.confirmed_trade
-                    or order.intent.kind == ActionKind.OPEN
-                )
-            ):
-                previous = order.verified_holding
-                if previous is not None and evidence.entry_price is None:
-                    if evidence.quantity == previous.quantity:
-                        evidence = previous
-                    elif previous.size_changed(evidence.quantity):
-                        held = self._positions.get(symbol)
-                        if (
-                            held is not None
-                            and held.position_id == order.intent.position.position_id
-                        ):
-                            self._positions[symbol] = held.awaiting_cost()
-                self._pending[symbol] = replace(order, verified_holding=evidence)
+            self._verify_holding(symbol, evidence)
             self._pending_holdings.pop(symbol, None)
         for symbol in patch.confirmed_flat:
             self._clear_position(symbol)
+
+    def _verify_holding(self, symbol, evidence):
+        order = self._pending.get(symbol)
+        if order is None or order.position_ended:
+            return
+        intent = order.intent
+        if not (
+            order.receipt or order.confirmed_trade or intent.kind == ActionKind.OPEN
+        ):
+            return
+        previous = order.verified_holding
+        if previous is not None and evidence.entry_price is None:
+            if evidence.quantity == previous.quantity:
+                evidence = previous
+            elif previous.size_changed(evidence.quantity):
+                held = self._positions.get(symbol)
+                if held is not None and held.position_id == intent.position.position_id:
+                    self._positions[symbol] = held.awaiting_cost()
+        self._pending[symbol] = replace(order, verified_holding=evidence)
+
+    def save_position_changes(self):
+        if self._changed_positions:
+            self._unsaved_symbols.update(self._changed_positions)
+            self._changed_positions.clear()
+            self.retry_snapshot()
 
     def retry_snapshot(self):
         if self._unsaved_symbols:
             try:
                 self.save()
-            except OSError:
-                logging.getLogger(self.market).exception(
+            except OSError, ValueError, TypeError, OverflowError:
+                self._logger.exception(
                     "交易状态未保存，暂停相关标的开仓和加仓，下轮重试"
                 )
 
@@ -177,6 +184,7 @@ class TradingState:
         )
 
     def _clear_position(self, symbol):
+        self._changed_positions.discard(symbol)
         self._positions.pop(symbol, None)
         self._pending_holdings.pop(symbol, None)
         self._forget_recovery(symbol)
@@ -192,16 +200,10 @@ class TradingState:
         self._forget_recovery(symbol)
         self._recovery_ids[symbol, side] = position_id
         try:
-            self._append_order_event(
-                {
-                    "type": "recovered",
-                    "symbol": symbol,
-                    "side": side,
-                    "position_id": position_id,
-                }
-            )
+            row = _recovery_row(symbol, side, position_id)
+            self._append_order_event({"type": "recovered", **row})
         except Exception:
-            logging.getLogger(self.market).exception("恢复仓号未落盘，继续持仓管理")
+            self._logger.exception("恢复仓号未落盘，继续持仓管理")
 
     def _forget_recovery(self, symbol):
         for side in PositionSide:
@@ -225,7 +227,7 @@ class TradingState:
                 self._forget_recovery(symbol)
                 self._recovery_ids[symbol, side] = position_id
         except KeyError, TypeError, ValueError:
-            logging.getLogger(self.market).exception("跳过无效恢复仓号")
+            self._logger.exception("跳过无效恢复仓号")
 
     def pending_order(self, symbol):
         return self._pending.get(symbol)
@@ -236,51 +238,52 @@ class TradingState:
     def remember_order(self, order, *, durable=False):
         symbol = order.intent.symbol
         if durable:
-            obs = self._observations.get(symbol)
             self._append_order_event(
                 {
                     "type": "pending",
                     "order": self._codec.encode_order(order),
-                    "observation": obs.model_dump(mode="json") if obs else None,
+                    "observation": dump_observation(self._observations.get(symbol)),
                 }
             )
         self._pending[symbol] = order
 
     def _restore_submit_state(self, order, event):
         intent = order.intent
-        active = self._positions.get(intent.symbol)
+        symbol = intent.symbol
+        active = self._positions.get(symbol)
         if active is not None:
             if active.position_id != intent.position.position_id:
                 return
             # 发单时的轨道和 OI 保护可能比上一次正式快照更新，订单本身不能证明有仓。
-            self._positions[intent.symbol] = intent.position.model_copy(
+            self._positions[symbol] = intent.position.model_copy(
                 update={"close_reason": active.close_reason}
             )
         if "observation" in event:
-            obs = event["observation"]
-            if obs is None:
-                self._observations.pop(intent.symbol, None)
-            else:
-                self._observations[intent.symbol] = Observation.model_validate(obs)
+            obs = read_observation(event["observation"])
+            _set_or_remove(self._observations, symbol, obs)
 
-    def _order_state(self, symbol, position, observation):
-        waiting = self._pending_holdings.get(symbol)
-        return {
-            "symbol": symbol,
-            **({"pending_holding": waiting.model_dump(mode="json")} if waiting else {}),
-            "position": self._codec.encode_position(position) if position else None,
-            "observation": observation.model_dump(mode="json") if observation else None,
-        }
+    def _order_state(self, symbol, position, observation, clear_position):
+        state = {"symbol": symbol}
+        if waiting := self._pending_holdings.get(symbol):
+            state["pending_holding"] = waiting.model_dump(mode="json")
+        state["position"] = self._codec.encode_position(position) if position else None
+        state["observation"] = dump_observation(observation)
+        state["clear_position"] = clear_position
+        return state
+
+    def _write_resolution(self, symbol, position, observation, clear_position, trade):
+        state = self._order_state(symbol, position, observation, clear_position)
+        event = {"type": "resolved", **state}
+        if trade is not None:
+            event["trade"] = trade
+        self._append_order_event(event)
 
     def _restore_order_state(self, event):
         symbol = event["symbol"]
         raw = event["position"]
         position = self._codec.decode_position(symbol, raw) if raw is not None else None
-        raw_obs = event["observation"]
-        observation = (
-            Observation.model_validate(raw_obs) if raw_obs is not None else None
-        )
-        if self.market == "AUTOA" and event["type"] == "resolved":
+        observation = read_observation(event["observation"])
+        if self.market == "AUTOA":
             self._check_simulation(
                 event.get("trade"),
                 symbol,
@@ -288,11 +291,7 @@ class TradingState:
                 observation,
                 event["clear_position"],
             )
-        self._apply_patch(
-            StatePatch(
-                positions=((symbol, position),), observations=((symbol, observation),)
-            )
-        )
+        self._apply_patch(_settlement_patch(symbol, position, observation))
         if event.get("clear_position") is True:
             self._clear_position(symbol)
         elif "pending_holding" in event:
@@ -301,16 +300,6 @@ class TradingState:
             )
         else:
             self._pending_holdings.pop(symbol, None)
-
-    def _write_resolution(self, symbol, position, observation, clear_position, trade):
-        self._append_order_event(
-            {
-                "type": "resolved",
-                **self._order_state(symbol, position, observation),
-                "clear_position": clear_position,
-                **({"trade": trade} if trade is not None else {}),
-            }
-        )
 
     def record_receipt(self, order, result, confirmed_time):
         try:
@@ -326,87 +315,57 @@ class TradingState:
                 exchange_update_ms=result.exchange_update_ms,
             )
         except ValidationError:
-            logging.getLogger(self.market).exception(
-                "首次成交回报字段异常，继续核实余仓并保存结算"
-            )
+            self._logger.exception("首次成交回报字段异常，继续核实余仓并保存结算")
             return
+        self._retain_confirmation(replace(order, receipt=receipt))
+
+    def _retain_confirmation(self, order, *, clear_position=False):
         symbol = order.intent.symbol
-        self._pending[symbol] = replace(order, receipt=receipt)
+        self._pending[symbol] = order
+        receipt = order.receipt
         try:
-            self._append_order_event(
-                {
+            if receipt is not None:
+                event = {
                     "type": "receipt",
                     "symbol": symbol,
                     "receipt": receipt.model_dump(mode="json"),
                 }
-            )
+            else:
+                event = {"type": "pending", "order": self._codec.encode_order(order)}
+                position = self._positions.get(symbol)
+                observation = self._observations.get(symbol)
+                event.update(
+                    self._order_state(symbol, position, observation, clear_position)
+                )
+            self._append_order_event(event)
         except Exception:
-            logging.getLogger(self.market).exception(
+            self._logger.exception(
                 "首次成交回报写入失败，改存快照后核实余仓"
+                if receipt is not None
+                else "备用记录写入失败，改存已确认成交快照"
             )
             self._unsaved_symbols.add(symbol)
             self.retry_snapshot()
-
-    def _retain_confirmation(self, order, trade, clear_position):
-        symbol = order.intent.symbol
-        pending = replace(order, receipt=None, confirmed_trade=trade)
-        self._pending[symbol] = pending
-        try:
-            self._append_order_event(
-                {
-                    "type": "pending",
-                    "order": self._codec.encode_order(pending),
-                    **self._order_state(
-                        symbol,
-                        self._positions.get(symbol),
-                        self._observations.get(symbol),
-                    ),
-                    "clear_position": clear_position,
-                }
-            )
-        except Exception:
-            logging.getLogger(self.market).exception(
-                "备用记录写入失败，改存已确认成交快照"
-            )
-            self._unsaved_symbols.add(symbol)
-            self.retry_snapshot()
-
-    def _simulation_fill(self, trade):
-        fill = SimulatedFill.from_trade(trade)
-        if fill.execution_id in self.history.unwritten:
-            raise ValueError("模拟成交编号重复，保留原始文件")
-        return fill
 
     def _check_simulation(self, trade, symbol, position, observation, clear_position):
-        fill = self._simulation_fill(trade)
+        fill = check_stock_fill(trade, self.history.unwritten)
         previous = self._positions.get(symbol)
         if (
             fill.symbol != symbol
             or (position is None) is not clear_position
-            or (
-                position is not None
-                and (
-                    position.position_id != fill.position_id
-                    or position.name != fill.name
-                    or any(
-                        trade.get(key) != value
-                        for key, value in record_position(position).items()
-                    )
-                )
-            )
-            or (fill.action == "OPEN") != (previous is None)
-            or (
-                previous is not None
-                and (
-                    previous.position_id != fill.position_id
-                    or previous.name != fill.name
-                    or not fill.before.matches(previous)
-                )
-            )
             or clear_position != (fill.remaining_quantity == 0)
+            or (fill.action == "OPEN") != (previous is None)
+            or any(
+                held.position_id != fill.position_id or held.name != fill.name
+                for held in (position, previous)
+                if held is not None
+            )
+            or (previous is not None and not fill.before.matches(previous))
         ):
             raise ValueError("模拟成交与持仓状态不一致，保留原始文件")
         if position is not None:
+            if any(trade.get(k) != v for k, v in record_position(position).items()):
+                raise ValueError("模拟成交与持仓状态不一致，保留原始文件")
             check_stock_observation(position, observation)
         prior = self._observations.get(symbol)
         if (
@@ -449,20 +408,15 @@ class TradingState:
             self._pending[symbol] = replace(
                 self._pending[symbol], verified_holding=verified_holding
             )
-        if pending_holding is None:
-            self._pending_holdings.pop(symbol, None)
-        else:
-            self._pending_holdings[symbol] = pending_holding
-        self.apply(
-            StatePatch(
-                positions=((symbol, position),), observations=((symbol, observation),)
-            )
-        )
+        _set_or_remove(self._pending_holdings, symbol, pending_holding)
+        self.apply(_settlement_patch(symbol, position, observation))
         self.resolve_order(
             symbol, durable=durable, clear_position=clear_position, trade=trade
         )
 
-    def resolve_order(self, symbol, *, durable=False, clear_position=False, trade=None):
+    def resolve_order(
+        self, symbol, *, durable=False, clear_position=False, trade=None, unfilled=False
+    ):
         pending = self._pending.get(symbol)
         if pending is not None and pending.confirmed_trade is not None:
             trade = pending.confirmed_trade
@@ -476,22 +430,36 @@ class TradingState:
                     symbol, position, observation, clear_position, trade
                 )
             except Exception:
+                if (
+                    unfilled
+                    and pending
+                    and not (pending.receipt or pending.confirmed_trade)
+                ):
+                    self._logger.exception("零成交解除事件写入失败，改存保仓快照")
+                    self._pending.pop(symbol)
+                    self._unsaved_symbols.add(symbol)
+                    self.retry_snapshot()
+                    return
                 if trade is not None and pending is not None:
                     if clear_position:
                         self._clear_position(symbol)
-                    self._retain_confirmation(
-                        self._pending[symbol], trade, clear_position
+                    confirmed = replace(
+                        self._pending[symbol], receipt=None, confirmed_trade=trade
                     )
+                    self._retain_confirmation(confirmed, clear_position=clear_position)
                 raise
         if clear_position:
             self._clear_position(symbol)
+        # 已同步的解除事件包含结算后的保护，不能再保存成交前的补丁。
+        if durable or self.market == "AUTOA":
+            self._changed_positions.discard(symbol)
         self._pending.pop(symbol, None)
 
     def _enqueue_trade(self, trade):
         try:
             return self.history.enqueue_trade(trade)
         except Exception:
-            logging.getLogger(self.market).exception("成交日志入队失败，保留至快照")
+            self._logger.exception("成交日志入队失败，保留至快照")
             if (trade := validated_trade(trade)) is not None:
                 return self.history.unwritten.setdefault(trade["execution_id"], trade)
             return None
@@ -502,48 +470,32 @@ class TradingState:
         self.journal.append(event)
 
     def _replay_event(self, event):
+        kind = event["type"]
         if self.market == "AUTOA" and (
-            event["type"] != "resolved" or "pending_holding" in event
+            kind != "resolved" or "pending_holding" in event
         ):
             raise ValueError("模拟恢复日志只能包含成交事件")
-        if event["type"] == "pending":
+        if kind == "pending":
             order = self._codec.decode_pending(event["order"])
             if "position" in event:
                 self._restore_order_state(event)
             else:
                 self._restore_submit_state(order, event)
             self.remember_order(order)
-        elif event["type"] == "receipt":
+        elif kind == "receipt":
             symbol = event["symbol"]
             order = self._pending.get(symbol)
             if order is not None:
                 receipt = self._codec.decode_receipt(event.get("receipt"), order)
                 if receipt is not None:
                     self._pending[symbol] = replace(order, receipt=receipt)
-        elif event["type"] == "recovered":
+        elif kind == "recovered":
             self._restore_recovery(event)
-        elif event["type"] in ("flat", "account"):
-            self._apply_patch(
-                StatePatch(
-                    positions=tuple(
-                        (k, self._codec.decode_position(k, v) if v else None)
-                        for k, v in event.get("positions", {}).items()
-                    ),
-                    observations=tuple(
-                        (k, Observation.model_validate(v) if v else None)
-                        for k, v in event["observations"].items()
-                    ),
-                    confirmed_flat=tuple(event["symbols"]),
-                    verified_held=tuple(
-                        (k, VerifiedHolding.model_validate(v))
-                        for k, v in event.get("verified_held", {}).items()
-                    ),
-                )
-            )
-        elif event["type"] == "resolved":
-            trade = event.get("trade")
+        elif kind in ("flat", "account"):
+            self._apply_patch(self._codec.decode_account(event))
+        elif kind == "resolved":
             self._restore_order_state(event)
-            self.resolve_order(event["symbol"], trade=trade)
+            self.resolve_order(event["symbol"], trade=event.get("trade"))
         else:
             raise ValueError("订单日志事件无效")
 
@@ -552,45 +504,35 @@ class TradingState:
         data = read_snapshot(self.filename)
         positions = {
             k: self._codec.decode_position(k, v)
-            for k, v in data.get("POSITIONS", {}).items()
+            for k, v in data.pop("POSITIONS", {}).items()
         }
         observations = {
             k: Observation.model_validate(v)
-            for k, v in data.get("OBSERVATIONS", {}).items()
+            for k, v in data.pop("OBSERVATIONS", {}).items()
         }
-        raw_pending = data.get("PENDING_ORDERS", {})
+        raw_pending = data.pop("PENDING_ORDERS", {})
+        raw_holdings = data.pop("PENDING_HOLDINGS", {})
         if not isinstance(raw_pending, dict):
             raise ValueError("状态文件待确认订单格式错误")
-        if self.market == "AUTOA" and (raw_pending or data.get("PENDING_HOLDINGS")):
+        if self.market == "AUTOA" and (raw_pending or raw_holdings):
             raise ValueError("模拟市场不应有待确认订单或待核实持仓")
-        pending = {k: self._codec.decode_pending(v) for k, v in raw_pending.items()}
+        self._pending = {
+            k: self._codec.decode_pending(v) for k, v in raw_pending.items()
+        }
         self._positions, self._observations = positions, observations
-        self._pending = pending
         self._pending_holdings = {
-            symbol: PendingHolding.model_validate(row)
-            for symbol, row in data.get("PENDING_HOLDINGS", {}).items()
+            k: PendingHolding.model_validate(v) for k, v in raw_holdings.items()
         }
-        self._extras = {
-            k: v
-            for k, v in data.items()
-            if k
-            not in (
-                "POSITIONS",
-                "OBSERVATIONS",
-                "PENDING_ORDERS",
-                "PENDING_HOLDINGS",
-                "ORDER_JOURNAL_SEQUENCE",
-                "UNWRITTEN_TRADES",
-                "RECOVERY_IDS",
-            )
-        }
+        recovery_ids = data.pop("RECOVERY_IDS", [])
+        unwritten = data.pop("UNWRITTEN_TRADES", [])
+        sequence = data.pop("ORDER_JOURNAL_SEQUENCE", 0)
+        self._extras = data
         self._unsaved_symbols.clear()
+        self._changed_positions.clear()
         self._recovery_ids.clear()
-        recovery_ids = data.get("RECOVERY_IDS", [])
         if isinstance(recovery_ids, list):
             for row in recovery_ids:
                 self._restore_recovery(row)
-        unwritten = data.get("UNWRITTEN_TRADES", [])
         if isinstance(unwritten, list):
             if self.market == "AUTOA":
                 check_stock_snapshot(positions, observations, unwritten)
@@ -600,9 +542,7 @@ class TradingState:
             raise ValueError("模拟市场待归档成交格式错误")
         else:
             logging.getLogger(__name__).error("待归档成交格式错误，继续恢复订单和持仓")
-        self.journal.replay(
-            int(data.get("ORDER_JOURNAL_SEQUENCE", 0)), self._replay_event
-        )
+        self.journal.replay(int(sequence), self._replay_event)
         for order in self._pending.values():
             if order.confirmed_trade:
                 self._enqueue_trade(order.confirmed_trade)
@@ -618,14 +558,13 @@ class TradingState:
                 k: v.model_dump(mode="json") for k, v in self._observations.items()
             },
         }
-        if self._recovery_ids:
-            orphan_ids = [
-                {"symbol": symbol, "side": side, "position_id": position_id}
-                for (symbol, side), position_id in self._recovery_ids.items()
-                if symbol not in self._positions
-            ]
-            if orphan_ids:
-                data["RECOVERY_IDS"] = orphan_ids
+        orphan_ids = [
+            _recovery_row(symbol, side, position_id)
+            for (symbol, side), position_id in self._recovery_ids.items()
+            if symbol not in self._positions
+        ]
+        if orphan_ids:
+            data["RECOVERY_IDS"] = orphan_ids
         if self._pending_holdings:
             data["PENDING_HOLDINGS"] = {
                 k: v.model_dump(mode="json") for k, v in self._pending_holdings.items()
@@ -645,4 +584,5 @@ class TradingState:
             return
         replace_snapshot(self.filename, self.serialize())
         self._unsaved_symbols.clear()
+        self._changed_positions.clear()
         self.journal.compact()

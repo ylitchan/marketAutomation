@@ -9,26 +9,20 @@ from trading.domain.position import (
     VolumeStop,
 )
 from trading.domain.state import StatePatch
-from trading.strategy.autoa.observation import (
-    VOLUME_CHEB_REQUIRED_HISTORY,
-    VOLUME_CHEB_SAMPLE_END_OFFSET,
-    VOLUME_CHEB_SAMPLE_START_OFFSET,
-    update_stock_observation,
-)
-from trading.strategy.protection import (
-    TAKE_PROFIT_ATR_FACTOR,
-    initial_rails,
-    signal_return,
-)
+from trading.strategy import protection
+from trading.strategy.autoa import observation
 
 
 def stock_entry(symbol, bars, state, context, calculate_atr):
     obs = state.observations.get(symbol)
     if obs is None:
         return Decision()
-    obs, bz = update_stock_observation(obs, bars)
+    obs, bz = observation.update_stock_observation(obs, bars)
     patch = StatePatch(observations=((symbol, obs),))
-    if len(bars) < VOLUME_CHEB_REQUIRED_HISTORY or bars.price <= bars.opens[-1]:
+    if (
+        len(bars) < observation.VOLUME_CHEB_REQUIRED_HISTORY
+        or bars.price <= bars.opens[-1]
+    ):
         return Decision(patch)
     n = (
         not bz
@@ -45,12 +39,12 @@ def stock_entry(symbol, bars, state, context, calculate_atr):
         return Decision(patch)
     if n and StrategyTag.N not in obs.strategy:
         obs = obs.model_copy(update={"strategy": (*obs.strategy, StrategyTag.N)})
-    sample = bars.volumes[VOLUME_CHEB_SAMPLE_START_OFFSET:VOLUME_CHEB_SAMPLE_END_OFFSET]
+    sample = bars.volumes[observation.VOLUME_CHEB_SAMPLE]
     if StrategyTag.N in obs.strategy:
-        target = bars.midprice + atr * TAKE_PROFIT_ATR_FACTOR
+        target = bars.midprice + atr * protection.TAKE_PROFIT_ATR_FACTOR
         stop, sign = obs.price, None
     else:
-        target, stop, sign = initial_rails(bars, 1, atr)
+        target, stop, sign = protection.initial_rails(bars, 1, atr)
     day = context.trading_day
     held = AsharePosition(
         take_profit=target,
@@ -63,17 +57,14 @@ def stock_entry(symbol, bars, state, context, calculate_atr):
         strategy=obs.strategy,
         guard=VolumeStop(volume=float(sum(sample) / len(sample))),
     )
-    return Decision(
-        patch,
-        AshareIntent(
-            ActionKind.OPEN,
-            symbol,
-            held,
-            bars.price,
-            atr,
-            trading_day=day,
-            observation=obs,
-            signal_return=signal_return(bars.price, target),
-        ),
-        inputs=DecisionInputs(atr),
+    intent = AshareIntent(
+        ActionKind.OPEN,
+        symbol,
+        held,
+        bars.price,
+        atr,
+        trading_day=day,
+        observation=obs,
+        signal_return=protection.signal_return(bars.price, target),
     )
+    return Decision(patch, intent, inputs=DecisionInputs(atr))

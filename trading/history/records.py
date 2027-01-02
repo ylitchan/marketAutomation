@@ -30,16 +30,25 @@ def history_text(value, *, required=False):
     return value
 
 
+def execution_id(event) -> str:
+    key = event["execution_id"]
+    if not isinstance(key, str) or not key:
+        raise ValueError("成交编号为空")
+    return key
+
+
+def _row_text(row):
+    return json.dumps(row, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+
+
 def validated_trade(event):
     try:
-        key = event["execution_id"]
-        if not isinstance(key, str) or not key:
-            raise ValueError("成交编号为空")
+        key = execution_id(event)
         confirmed = dt.datetime.fromisoformat(event["confirmed_time"])
         if event["confirmed_time"][:7] != confirmed.strftime("%Y-%m"):
             raise ValueError("确认时间格式无效")
         try:
-            json.dumps(event, ensure_ascii=False, allow_nan=False).encode("utf-8")
+            _row_text(event).encode("utf-8")
         except ValueError, TypeError, OverflowError:
             logger.error("成交含无效附加值，记为空值: %s", key)
             event = json.loads(
@@ -54,19 +63,15 @@ def validated_trade(event):
 
 def encode_row(row):
     try:
-        text = json.dumps(
-            row, ensure_ascii=False, allow_nan=False, separators=(",", ":")
-        )
+        text = _row_text(row)
     except ValueError:
-        normalized = json.loads(json.dumps(row), parse_constant=lambda _: None)
-        text = json.dumps(
-            normalized, ensure_ascii=False, allow_nan=False, separators=(",", ":")
-        )
+        text = _row_text(json.loads(json.dumps(row), parse_constant=lambda _: None))
     return (text + "\n").encode("utf-8")
 
 
 def record_position(position: Position, *, closed=False):
     guard = position.guard
+    cost = position.pending_cost
     row = {
         "position_side": position.position_side.value,
         "strategy": format_strategy_tags(position.strategy),
@@ -77,9 +82,7 @@ def record_position(position: Position, *, closed=False):
         "stop_atr_sign": position.stop_atr_sign,
         "tp_count": position.tp_count,
         "dca_count": position.dca_count,
-        "pending_cost": position.pending_cost.model_dump()
-        if position.pending_cost
-        else None,
+        "pending_cost": cost.model_dump() if cost else None,
         "oi_threshold": positive_number(guard.open_interest)
         if isinstance(guard, OIStop)
         else None,

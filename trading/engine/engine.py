@@ -7,7 +7,6 @@ from dataclasses import replace
 from uuid import uuid4
 
 from trading.clock import market_time
-from trading.domain.decision import Decision
 from trading.domain.order import (
     ActionKind,
     AshareIntent,
@@ -54,20 +53,21 @@ class TradingEngine:
     async def run_market_cycle(self, now=None):
         async with self._cycle_lock:
             try:
+                now = market_time(now)
+                timeout = self.CYCLE_TIMEOUT_SECONDS
+                deadline = time.monotonic() + timeout
                 await asyncio.wait_for(
-                    self.scanner.scan(
-                        market_time(now),
-                        time.monotonic() + self.CYCLE_TIMEOUT_SECONDS,
-                        self.process_instrument,
-                    ),
-                    self.CYCLE_TIMEOUT_SECONDS,
+                    self.scanner.scan(now, deadline, self.process_instrument), timeout
                 )
             except TimeoutError:
                 self.logger.info("扫描窗口到期，未完成标的保留待后续扫描")
             except Exception:
                 self.logger.exception("扫描失败")
             finally:
-                await self.state.history.flush()
+                try:
+                    self.state.save_position_changes()
+                finally:
+                    await self.state.history.flush()
 
     async def process_instrument(self, symbol, context):
         diagnostic_scope = request_scope.set("other")
@@ -77,20 +77,14 @@ class TradingEngine:
                 request_scope.set("pending")
                 async with self._semaphore:
                     result = await self.executor.reconcile(pending)
-                    await self._finish_execution(pending, result, context, notify=True)
-                return (
-                    ScanOutcome.PENDING
-                    if result.status == ExecutionStatus.UNKNOWN
-                    else ScanOutcome.PROCESSED
-                )
+                    await self._finish_execution(pending, result, context)
+                if result.status == ExecutionStatus.UNKNOWN:
+                    return ScanOutcome.PENDING
+                return ScanOutcome.PROCESSED
+
             prior = self.state.snapshot()
-            request_scope.set(
-                "held"
-                if symbol in prior.positions
-                else "observed"
-                if symbol in prior.observations
-                else "unobserved"
-            )
+            scope = "observed" if symbol in prior.observations else "unobserved"
+            request_scope.set("held" if symbol in prior.positions else scope)
             decision = await self.strategy.prepare_instrument(symbol, prior, context)
             self.state.apply(decision.patch)
             if not decision.proceed:
@@ -103,100 +97,7 @@ class TradingEngine:
                 bars = await self.strategy.data.fetch_bars(symbol, context)
                 if not bars:
                     return ScanOutcome.NO_DATA
-                state = self.state.snapshot()
-                observation_ready = False
-                try:
-                    self.state.apply(
-                        await self.strategy.maintain_observation(
-                            symbol, bars, state, context
-                        )
-                    )
-                    observation_ready = True
-                except Exception:
-                    if symbol not in state.positions:
-                        raise
-                    self.logger.exception(f"{symbol}观察维护失败，继续原持仓管理")
-                state = self.state.snapshot()
-                held = state.positions.get(symbol)
-                reversal = Decision()
-                reversal_status = False if observation_ready else "unavailable"
-                if observation_ready and held is not None:
-                    try:
-                        reversal = await self.strategy.reversal_signal(
-                            symbol, bars, state, context
-                        )
-                        self.state.apply(reversal.patch)
-                        reversal_status = (
-                            "unavailable"
-                            if reversal.confirmation is not None
-                            and reversal.confirmation.confirmed is None
-                            else reversal.intent is not None
-                        )
-                    except Exception:
-                        reversal_status = "unavailable"
-                        self.logger.exception(
-                            f"{symbol}反向信号确认失败，继续原持仓管理"
-                        )
-                        reversal = Decision()
-                if reversal.intent is not None:
-                    intent = TradeIntent(
-                        ActionKind.CLOSE,
-                        symbol,
-                        held.model_copy(update={"close_reason": "反向信号"}),
-                        bars.price,
-                        reversal.intent.atr,
-                    )
-                    inputs = reversal.inputs
-                else:
-                    decision = await (
-                        self.strategy.manage_position(symbol, bars, state, context)
-                        if held is not None
-                        else self.strategy.evaluate_signal(symbol, bars, state, context)
-                    )
-                    self.state.apply(decision.patch)
-                    if held is None and decision.patch.positions:
-                        held = self.state.snapshot().positions.get(symbol)
-                        if held is not None:
-                            self.state.remember_recovery(symbol, held)
-                            if symbol in state.pending_holdings:
-                                # 已确认余仓，先用原保护检查退出；恢复当轮不能增加敞口。
-                                resumed = replace(state, positions={symbol: held})
-                                decision = await self.strategy.manage_position(
-                                    symbol, bars, resumed, context
-                                )
-                                self.state.apply(decision.patch)
-                    intent, inputs = decision.intent, decision.inputs
-                signal = capture_signal(
-                    self.state.history,
-                    self.strategy.MARKET,
-                    self.logger,
-                    symbol,
-                    bars,
-                    context,
-                    held,
-                    inputs,
-                    reversal=reversal_status,
-                    confirmation=reversal.confirmation,
-                    intent=intent,
-                )
-                if intent is None:
-                    return ScanOutcome.PROCESSED
-                executed = await self.execute_action(
-                    intent, context, signal=signal, revision=revision
-                )
-                if self.state.pending_order(symbol) is not None:
-                    return ScanOutcome.PENDING
-                if (
-                    reversal.intent is not None
-                    and executed
-                    and symbol not in self.state.snapshot().positions
-                ):
-                    await self.execute_action(
-                        reversal.intent, context, signal=signal, revision=revision
-                    )
-                    if self.state.pending_order(symbol) is not None:
-                        return ScanOutcome.PENDING
-            return ScanOutcome.PROCESSED
+                return await self._trade_bars(symbol, bars, context, revision)
         except InsufficientKlineHistory as error:
             self.logger.info(str(error))
             return ScanOutcome.SKIPPED
@@ -205,6 +106,90 @@ class TradingEngine:
             return ScanOutcome.FAILED
         finally:
             request_scope.reset(diagnostic_scope)
+
+    async def _trade_bars(self, symbol, bars, context, revision):
+        strategy, store = self.strategy, self.state
+        before = store.snapshot()
+        unavailable = False
+        try:
+            patch = await strategy.maintain_observation(symbol, bars, before, context)
+            store.apply(patch)
+        except Exception:
+            if symbol not in before.positions:
+                raise
+            self.logger.exception(f"{symbol}观察维护失败，继续原持仓管理")
+            unavailable = True
+
+        async def decide(evaluate, snapshot):
+            decision = await evaluate(symbol, bars, snapshot, context)
+            store.apply(decision.patch)
+            return decision
+
+        state = store.snapshot()
+        held = state.positions.get(symbol)
+        reverse = confirmation = None
+        if held is None:
+            decision = await decide(strategy.evaluate_signal, state)
+            if decision.patch.positions:
+                held = store.position(symbol)
+            if held is not None:
+                store.remember_recovery(symbol, held)
+                if symbol in state.pending_holdings:
+                    # 已确认余仓，先用原保护检查退出；恢复当轮不能增加敞口。
+                    resumed = replace(state, positions={symbol: held})
+                    decision = await decide(strategy.manage_position, resumed)
+        else:
+            if not unavailable:
+                try:
+                    decision = await decide(strategy.reversal_signal, state)
+                    confirmation = decision.confirmation
+                    unavailable = (
+                        confirmation is not None and confirmation.confirmed is None
+                    )
+                    reverse = decision.intent
+                except Exception:
+                    self.logger.exception(f"{symbol}反向信号确认失败，继续原持仓管理")
+                    unavailable = True
+                    confirmation = None
+            if reverse is None:
+                decision = await decide(strategy.manage_position, state)
+
+        intent = decision.intent
+        if reverse is not None:
+            intent = TradeIntent(
+                ActionKind.CLOSE,
+                symbol,
+                held.model_copy(update={"close_reason": "反向信号"}),
+                bars.price,
+                reverse.atr,
+            )
+        signal = capture_signal(
+            store.history,
+            strategy.MARKET,
+            self.logger,
+            symbol,
+            bars,
+            context,
+            held,
+            decision.inputs,
+            reversal="unavailable" if unavailable else reverse is not None,
+            confirmation=confirmation,
+            intent=intent,
+        )
+        if intent is None:
+            return ScanOutcome.PROCESSED
+        executed = await self.execute_action(
+            intent, context, signal=signal, revision=revision
+        )
+        if store.pending_order(symbol) is not None:
+            return ScanOutcome.PENDING
+        if reverse is not None and executed and store.position(symbol) is None:
+            await self.execute_action(
+                reverse, context, signal=signal, revision=revision
+            )
+            if store.pending_order(symbol) is not None:
+                return ScanOutcome.PENDING
+        return ScanOutcome.PROCESSED
 
     def _remove_position(self, intent, context, *, confirmed_flat=False):
         observation = self.strategy.observation_after_close(
@@ -218,62 +203,60 @@ class TradingEngine:
             )
         )
 
+    async def _send_signal(self, intent):
+        await self.notifications.send(
+            self.messages.signal_message(intent), channel=self.messages.SIGNAL_CHANNEL
+        )
+
     async def execute_action(
         self, intent, context, *, signal=None, revision=None
     ) -> bool:
-        if self.state.pending_order(intent.symbol) is not None:
+        state, executor = self.state, self.executor
+        symbol = intent.symbol
+        opening = intent.kind == ActionKind.OPEN
+        closing = intent.kind == ActionKind.CLOSE
+        if state.pending_order(symbol) is not None:
             return False
-        if intent.kind != ActionKind.CLOSE and not self.state.can_increase(
-            intent.symbol
-        ):
+        if not closing and not state.can_increase(symbol):
             return False
         if isinstance(intent, AshareIntent) and not intent.is_current(
-            self.state.position(intent.symbol), context.trading_day
+            state.position(symbol), context.trading_day
         ):
             return False
         if revision is None:
-            revision = self.executor.signal_revision
-        if (
-            intent.kind == ActionKind.OPEN
-            and revision != self.executor.signal_revision
-            and not self.executor.signal_still_valid(intent, signal)
-        ):
+            revision = executor.signal_revision
+
+        def signal_expired():
+            return (
+                revision != executor.signal_revision
+                and not executor.signal_still_valid(intent, signal)
+            )
+
+        if opening and signal_expired():
             return False
-        prior_holding = None
+        prior = None
 
         def record_holding(evidence):
-            nonlocal prior_holding
-            prior_holding = evidence
-            if (
-                intent.kind == ActionKind.CLOSE
-                and self.state.pending_holding(intent.symbol) is not None
-            ):
-                self.state.apply(StatePatch(verified_held=((intent.symbol, evidence),)))
+            nonlocal prior
+            prior = evidence
+            if closing and state.pending_holding(symbol) is not None:
+                state.apply(StatePatch(verified_held=((symbol, evidence),)))
 
-        if self.executor.REQUIRES_ORDER_JOURNAL and intent.kind != ActionKind.OPEN:
-            order = await self.executor.prepare(intent, on_holding=record_holding)
+        live = executor.REQUIRES_ORDER_JOURNAL
+        if live and not opening:
+            order = await executor.prepare(intent, on_holding=record_holding)
         else:
-            order = await self.executor.prepare(intent)
+            order = await executor.prepare(intent)
         if order is None:
             return False
-        if (
-            not order.no_position
-            and intent.kind != ActionKind.CLOSE
-            and revision != self.executor.signal_revision
-            and not self.executor.signal_still_valid(intent, signal)
-        ):
-            self.logger.warning(f"{intent.symbol}校时后信号失效，取消本次委托")
-            return False
-        if (
-            intent.kind == ActionKind.OPEN
-            and self.messages.SIGNAL_BEFORE_ORDER
-            and not order.no_position
-        ):
-            await self.notifications.send(
-                self.messages.signal_message(intent),
-                channel=self.messages.SIGNAL_CHANNEL,
-            )
-        durable = self.executor.REQUIRES_ORDER_JOURNAL and not order.no_position
+        if not order.no_position:
+            if not closing and signal_expired():
+                self.logger.warning(f"{symbol}校时后信号失效，取消本次委托")
+                return False
+            if opening and self.messages.SIGNAL_BEFORE_ORDER:
+                await self._send_signal(intent)
+
+        durable = live and not order.no_position
         order = replace(
             order,
             signal=signal
@@ -284,19 +267,16 @@ class TradingEngine:
         )
         if durable:
             try:
-                self.state.remember_order(order, durable=True)
+                state.remember_order(order, durable=True)
             except Exception:
                 self.logger.exception("真实订单恢复日志保存失败，取消提交")
                 return False
         result = await self._submit_once(
-            order,
-            context,
-            revision=revision if durable else None,
-            prior=prior_holding,
+            order, context, revision=revision if durable else None, prior=prior
         )
         if durable and result.status == ExecutionStatus.REVALIDATE:
             try:
-                retry = await self.executor.prepare_retry(order, prior_holding)
+                retry = await executor.prepare_retry(order, prior)
             except asyncio.CancelledError:
                 await self._finish_execution(order, result, context)
                 raise
@@ -308,90 +288,78 @@ class TradingEngine:
                 RuntimeError,
                 OSError,
             ) as error:
-                self.logger.warning(
-                    f"{intent.symbol}拒单复验失败:{type(error).__name__}"
-                )
+                self.logger.warning(f"{symbol}拒单复验失败:{type(error).__name__}")
                 retry = None
-            if self.state.pending_order(intent.symbol) is not order:
+            if state.pending_order(symbol) is not order:
                 return False
             if retry is None:
-                self.logger.warning(f"{intent.symbol}复验条件不满足，放弃重试")
+                self.logger.warning(f"{symbol}复验条件不满足，放弃重试")
             elif retry.no_position:
                 result = ExecutionResult(
                     ExecutionStatus.NO_POSITION, remaining_quantity=0
                 )
-            elif intent.kind == ActionKind.CLOSE or self.state.can_increase(
-                intent.symbol
-            ):
+            elif closing or state.can_increase(symbol):
                 result = await self._submit_once(
-                    order, context, revision=revision, prior=prior_holding, retry=True
+                    order, context, revision=revision, prior=prior, retry=True
                 )
         return await self._finish_execution(order, result, context)
 
     async def _submit_once(self, order, context, *, revision, prior, retry=False):
-        if revision is not None:
-            parent = asyncio.current_task()
+        if revision is None:
+            submission = self.executor.submit(order)
+        else:
             submission = self.executor.submit_checked(
                 order,
                 prior,
                 revision=revision,
                 retry=retry,
-                cancelled=parent.cancelling,
+                cancelled=asyncio.current_task().cancelling,
             )
-        else:
-            submission = self.executor.submit(order)
         submitting = asyncio.create_task(submission)
         try:
             return await asyncio.shield(submitting)
         except asyncio.CancelledError:
             try:
                 result = await submitting
-                await self._finish_execution(order, result, context, notify=True)
+                await self._finish_execution(order, result, context)
             finally:
                 raise
 
     async def _finish_execution(self, order, result, context, *, notify=True):
         intent = order.intent
-        durable = (
-            self.executor.REQUIRES_ORDER_JOURNAL
-            and self.state.pending_order(intent.symbol) is not None
-        )
-        if result.status == ExecutionStatus.UNKNOWN:
+        symbol, kind = intent.symbol, intent.kind
+        status = result.status
+        if status == ExecutionStatus.UNKNOWN:
             return False
-        if result.status == ExecutionStatus.ABSENT:
-            # 查无原单本身不是成交，只有之前已确认的平仓需要结清冷却。
-            waiting = self.state.pending_holding(intent.symbol)
-            if (
-                waiting is not None
-                and waiting.action == "CLOSE"
-                and waiting.position.position_id == intent.position.position_id
-            ):
-                self._remove_position(intent, context, confirmed_flat=True)
+        live = self.executor.REQUIRES_ORDER_JOURNAL
+        durable = live and self.state.pending_order(symbol) is not None
+        if not result.filled:
+            flat = status in (ExecutionStatus.ABSENT, ExecutionStatus.NO_POSITION)
+            if status == ExecutionStatus.ABSENT:
+                # 查无原单本身不是成交，只有之前已确认的平仓需要结清冷却。
+                waiting = self.state.pending_holding(symbol)
+                if (
+                    waiting is not None
+                    and waiting.action == "CLOSE"
+                    and waiting.position.position_id == intent.position.position_id
+                ):
+                    self._remove_position(intent, context, confirmed_flat=True)
+            elif status == ExecutionStatus.NO_POSITION:
+                standalone = live and not durable
+                self._remove_position(intent, context, confirmed_flat=standalone)
+                if standalone:
+                    return False
             self.state.resolve_order(
-                intent.symbol, durable=durable, clear_position=True
+                symbol, durable=durable, clear_position=flat, unfilled=not flat
             )
             return False
-        if result.status == ExecutionStatus.NO_POSITION:
-            standalone = self.executor.REQUIRES_ORDER_JOURNAL and not durable
-            self._remove_position(intent, context, confirmed_flat=standalone)
-            if not standalone:
-                self.state.resolve_order(
-                    intent.symbol, durable=durable, clear_position=True
-                )
-            return False
-        if not result.filled:
-            self.state.resolve_order(intent.symbol, durable=durable)
-            return False
-        confirmed_time = (
-            order.receipt.confirmed_time if order.receipt else market_time()
-        )
-        if (
-            durable
-            and intent.kind != ActionKind.OPEN
-            and not order.receipt
-            and not order.confirmed_trade
-        ):
-            self.state.record_receipt(order, result, confirmed_time)
+
+        if order.receipt:
+            confirmed_time = order.receipt.confirmed_time
+        else:
+            confirmed_time = market_time()
+            if durable and kind != ActionKind.OPEN and not order.confirmed_trade:
+                self.state.record_receipt(order, result, confirmed_time)
         try:
             result = await self.executor.complete_result(order, result)
         finally:
@@ -408,31 +376,30 @@ class TradingEngine:
             )
         if not notify:
             return True
-        if intent.kind == ActionKind.OPEN and not self.messages.SIGNAL_BEFORE_ORDER:
-            await self.notifications.send(
-                self.messages.signal_message(intent),
-                channel=self.messages.SIGNAL_CHANNEL,
-            )
+        if kind == ActionKind.OPEN and not self.messages.SIGNAL_BEFORE_ORDER:
+            await self._send_signal(intent)
         message = self.messages.trade_message(order, settled_result, position)
         if message:
             await self.notifications.send(message, channel="pushplus")
-        if durable and intent.kind == ActionKind.CLOSE:
+        if durable and kind == ActionKind.CLOSE:
             return result.fully_executed and result.remaining_quantity == 0
         return True
 
     async def push_daily_report(self, now=None):
         async with self._cycle_lock:
             now = market_time(now)
+            strategy, state = self.strategy, self.state
+            timeout = self.DAILY_TIMEOUT_SECONDS
             try:
-                if not await self.strategy.daily_report_due(now):
+                if not await strategy.daily_report_due(now):
                     return
                 try:
                     try:
                         report = await asyncio.wait_for(
                             self.messages.build_daily_report(
-                                self.strategy.data, now, self.state.snapshot()
+                                strategy.data, now, state.snapshot()
                             ),
-                            self.DAILY_TIMEOUT_SECONDS,
+                            timeout,
                         )
                         await asyncio.wait_for(
                             self.notifications.send(report, channel="pushplus"),
@@ -442,18 +409,17 @@ class TradingEngine:
                         self.logger.exception("每日报告失败")
                     try:
                         changed, patch = await asyncio.wait_for(
-                            self.strategy.refresh_universe(now, self.state.snapshot()),
-                            self.DAILY_TIMEOUT_SECONDS,
+                            strategy.refresh_universe(now, state.snapshot()), timeout
                         )
-                        self.state.apply(patch)
+                        state.apply(patch)
                         if changed:
                             self.scanner.window_id = None
                     except Exception:
                         self.logger.exception("标的池刷新失败")
                 finally:
                     try:
-                        self.state.save()
+                        state.save()
                     except Exception:
                         self.logger.exception("保存失败，保留旧文件")
             finally:
-                await self.state.history.flush()
+                await state.history.flush()

@@ -5,14 +5,13 @@ from trading.domain.decision import Decision, DecisionInputs, EntryConfirmation
 from trading.domain.order import ActionKind, TradeIntent
 from trading.domain.position import (
     OIStop,
-    OrderSide,
     Position,
     PositionSide,
     StrategyTag,
 )
 from trading.markets.binance.records import oi_reading
 from trading.strategy import indicators
-from trading.strategy.protection import signal_return
+from trading.strategy.protection import initial_rails, signal_return
 
 BASIS_RATE_THRESHOLD = 0.02
 BD_OI_DRAWDOWN_RATIO = 0.1
@@ -30,6 +29,13 @@ def oi_stop_threshold(statistics):
     if not math.isfinite(threshold) or threshold <= 0:
         raise ValueError("计算出的OI止损阈值无效")
     return threshold
+
+
+def _long_ratio(item):
+    if (account := item.get("longAccount")) is not None:
+        return float(account)
+    ratio = float(item["longShortRatio"])
+    return ratio / (1 + ratio)
 
 
 async def confirm_entry(data, symbol, position_side, dtn) -> EntryConfirmation:
@@ -77,28 +83,20 @@ async def confirm_entry(data, symbol, position_side, dtn) -> EntryConfirmation:
         if not lsr_1h:
             return check
         timestamp = int(oi_1h[end - 1]["timestamp"])
-        reference = next(
-            (row for row in reversed(lsr_1h) if int(row["timestamp"]) == timestamp),
-            None,
-        )
-        if reference is None:
+        for reference in reversed(lsr_1h):
+            if int(reference["timestamp"]) == timestamp:
+                break
+        else:
             return check
 
-        def _extract_long_ratio(item):
-            long_account = item.get("longAccount")
-            if long_account is not None:
-                return float(long_account)
-            lsr = float(item["longShortRatio"])
-            return lsr / (1 + lsr)
-
         blend = (
-            sample[-1] * _extract_long_ratio(reference)
+            sample[-1] * _long_ratio(reference)
             + (current_oi - sample[-1]) * OI_DELTA_LONG_RATIO_WEIGHT
         ) / current_oi
         lsr_5m = await data.lsr_5m(symbol)
         if not lsr_5m:
             return check
-        if blend < _extract_long_ratio(lsr_5m[0]):
+        if blend < _long_ratio(lsr_5m[0]):
             return replace(check, confirmed=False)
         return replace(
             check,
@@ -111,7 +109,8 @@ async def confirm_entry(data, symbol, position_side, dtn) -> EntryConfirmation:
         return check
 
 
-def open_from_signal(
+async def open_from_signal(
+    data,
     symbol,
     bars,
     obs,
@@ -119,21 +118,15 @@ def open_from_signal(
     side: PositionSide,
     confirmation: EntryConfirmation,
     atr,
-    rails,
-    basis,
 ) -> Decision:
-    target, stop, sign = rails
     is_long = side == PositionSide.LONG
+    target, stop, sign = initial_rails(bars, 1 if is_long else -1, atr)
+    basis = await data.basis_rate(symbol)
     ratio, threshold = confirmation.ratio, confirmation.threshold
+    stop_oi = threshold if is_long and threshold is not None else 0
     tags = obs.strategy
     if basis < -BASIS_RATE_THRESHOLD if is_long else basis > BASIS_RATE_THRESHOLD:
         tags = (*tags, StrategyTag.BASIS)
-    obs = obs.model_copy(
-        update={
-            "strategy": tags,
-            "side": OrderSide.BUY if is_long else OrderSide.SELL,
-        }
-    )
     held = Position(
         take_profit=target,
         stop_loss=stop,
@@ -143,24 +136,20 @@ def open_from_signal(
         name=symbol,
         date=int(now.strftime("%Y%m%d")),
         strategy=tags,
-        guard=OIStop(open_interest=threshold)
-        if is_long and threshold is not None
-        else OIStop(open_interest=0),
+        guard=OIStop(open_interest=stop_oi),
         long_short_ratio=f"{ratio:.4f}" if ratio is not None else "",
         basis_rate=f"{basis:.4%}",
     )
-    return Decision(
-        intent=TradeIntent(
-            ActionKind.OPEN,
-            symbol,
-            held,
-            bars.price,
-            atr,
-            observation=obs,
-            signal_return=signal_return(bars.price, target),
-        ),
-        inputs=DecisionInputs(
-            atr, oi_5m=confirmation.oi, oi_1h_peak=confirmation.oi_1h_peak
-        ),
-        confirmation=confirmation,
+    intent = TradeIntent(
+        ActionKind.OPEN,
+        symbol,
+        held,
+        bars.price,
+        atr,
+        observation=obs.model_copy(update={"strategy": tags, "side": held.open_side}),
+        signal_return=signal_return(bars.price, target),
     )
+    inputs = DecisionInputs(
+        atr, oi_5m=confirmation.oi, oi_1h_peak=confirmation.oi_1h_peak
+    )
+    return Decision(intent=intent, inputs=inputs, confirmation=confirmation)

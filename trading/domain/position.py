@@ -1,3 +1,4 @@
+from collections import Counter
 from datetime import date as calendar_date
 from enum import Enum
 from typing import Literal
@@ -139,20 +140,18 @@ class AshareInventory(BaseModel):
     def sellable(self, day: int) -> int:
         if day < self.last_buy_date:
             return 0
-        return (
-            self.shares - self.last_buy_shares
-            if day == self.last_buy_date
-            else self.shares
-        )
+        if day == self.last_buy_date:
+            return self.shares - self.last_buy_shares
+        return self.shares
 
     def add_lot(self, day: int) -> AshareInventory:
         if day < self.last_buy_date:
             raise ValueError("加仓日期早于最近买入日")
-        bought = self.last_buy_shares if day == self.last_buy_date else 0
+        shares = self.shares + ASHARE_LOT_SIZE
         return AshareInventory(
-            shares=self.shares + ASHARE_LOT_SIZE,
+            shares=shares,
             last_buy_date=day,
-            last_buy_shares=bought + ASHARE_LOT_SIZE,
+            last_buy_shares=shares - self.sellable(day),
         )
 
     def average_after_add(self, entry: float, price: float) -> float:
@@ -198,8 +197,7 @@ class PendingHolding(BaseModel):
 
 
 def format_strategy_tags(strategies):
-    counts = {}
-    for strategy in strategies:
-        value = strategy.value if isinstance(strategy, Enum) else str(strategy)
-        counts[value] = counts.get(value, 0) + 1
+    counts = Counter(
+        tag.value if isinstance(tag, Enum) else str(tag) for tag in strategies
+    )
     return ",".join(f"{v}*{count}" if count > 1 else v for v, count in counts.items())

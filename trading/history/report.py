@@ -5,6 +5,7 @@ import math
 import os
 import re
 import zlib
+from collections import defaultdict
 from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -18,7 +19,7 @@ from openpyxl.worksheet._writer import WorksheetWriter
 from openpyxl.writer.excel import ExcelWriter
 from openpyxl.xml.constants import MAX_ROW
 
-from trading.clock import MARKET_TIMEZONE
+from trading.clock import market_time
 from trading.history.records import history_text
 from trading.history.writer import trade_file_stat, trade_month_paths
 
@@ -51,10 +52,7 @@ def _positive(event, field):
 def _confirmed_time(timestamp: str) -> datetime:
     if not re.match(r"\d{4}-\d\d-\d\d[T ]\d\d:\d\d", timestamp):
         raise ValueError("缺少平仓确认时间")
-    confirmed = datetime.fromisoformat(timestamp)
-    if confirmed.tzinfo is not None:
-        return confirmed.astimezone(MARKET_TIMEZONE)
-    return confirmed
+    return market_time(datetime.fromisoformat(timestamp))
 
 
 def _close_row(event, market, confirmed: datetime):
@@ -62,7 +60,8 @@ def _close_row(event, market, confirmed: datetime):
         raise ValueError("市场与流水目录不符")
     symbol = history_text(event["symbol"], required=True)
     if market == "AUTOA":
-        symbol = f"{history_text(event['name'], required=True)} {symbol}"
+        name = history_text(event["name"], required=True)
+        symbol = history_text(f"{name} {symbol}")
     side = event["position_side"]
     if side not in ("LONG", "SHORT"):
         raise ValueError("持仓方向无效")
@@ -91,7 +90,7 @@ def _close_row(event, market, confirmed: datetime):
     )
     return (
         confirmed.strftime("%Y-%m-%d %H:%M:%S"),
-        history_text(symbol),
+        symbol,
         side,
         entry,
         price,
@@ -107,17 +106,21 @@ def _close_row(event, market, confirmed: datetime):
     )
 
 
-@dataclass
-class _MonthError:
-    cause: Exception
-    years: set[int] = field(default_factory=set)
+def _possible_shanghai_years(path: Path):
+    year = int(path.stem[:4])
+    if path.stem.endswith("-12"):
+        return {year, year + 1}
+    if path.stem.endswith("-01"):
+        return {year, year - 1}
+    return {year}
 
 
 @dataclass
 class _Month:
     rows: dict[str, tuple[int, tuple]] = field(default_factory=dict)
     unfinished: bool = False
-    error: _MonthError | None = None
+    error: Exception | None = None
+    blocked: set[int] = field(default_factory=set)
 
 
 def _month_rows(path, market):
@@ -131,18 +134,16 @@ def _month_rows(path, market):
             confirmed = None
             try:
                 # 先读出确认时间，再拒绝含 NaN 或 Infinity 的整行，避免误挡相邻年度。
-                invalid_constants = []
-                event = json.loads(
-                    line.decode("utf-8"), parse_constant=invalid_constants.append
-                )
+                invalid = []
+                event = json.loads(line.decode("utf-8"), parse_constant=invalid.append)
                 if not isinstance(event, dict):
                     raise TypeError("成交记录不是对象")
                 action = event.get("action")
-                if action in ("OPEN", "ADD") and not invalid_constants:
+                if action in ("OPEN", "ADD") and not invalid:
                     continue
                 confirmed = _confirmed_time(event["confirmed_time"])
-                if invalid_constants:
-                    raise ValueError(f"非法 JSON 常量 {invalid_constants[0]}")
+                if invalid:
+                    raise ValueError(f"非法 JSON 常量 {invalid[0]}")
                 if action != "CLOSE":
                     raise ValueError("未知成交动作")
                 row = _close_row(event, market, confirmed)
@@ -155,23 +156,12 @@ def _month_rows(path, market):
                 RecursionError,
             ) as exc:
                 if month.error is None:
-                    month.error = _MonthError(
-                        ValueError(f"成交流水无效 {path}:{number} {exc}")
-                    )
+                    month.error = ValueError(f"成交流水无效 {path}:{number} {exc}")
                 if confirmed is None:
-                    month.error.years.update(_possible_shanghai_years(path))
+                    month.blocked.update(_possible_shanghai_years(path))
                 else:
-                    month.error.years.add(confirmed.year)
+                    month.blocked.add(confirmed.year)
     return month
-
-
-def _possible_shanghai_years(path: Path):
-    year = int(path.stem[:4])
-    yield year
-    if path.stem.endswith("-12"):
-        yield year + 1
-    elif path.stem.endswith("-01"):
-        yield year - 1
 
 
 def _cell(sheet, value):
@@ -193,12 +183,12 @@ class _ReportWriter(ExcelWriter):
         self.manifest.append(ws)
 
 
-@dataclass
 class _Year:
-    sheets: dict[str, dict[str, tuple]] = field(
-        default_factory=lambda: {title: {} for title in _SHEETS.values()}
-    )
-    transfers: dict[int, list[tuple[str, str, tuple]]] = field(default_factory=dict)
+    def __init__(self):
+        self.sheets: dict[str, dict[str, tuple]] = {
+            title: {} for title in _SHEETS.values()
+        }
+        self.transfers: dict[int, list[tuple[str, str, tuple]]] = defaultdict(list)
 
     def retaining_transfers(self):
         sheets = {title: rows.copy() for title, rows in self.sheets.items()}
@@ -210,24 +200,20 @@ class _Year:
 
 def _visible_order_ids(report: Path):
     # 冷启动时流水中仍有历年重复编号，不能据此推断原表仍显示该行。
+    column = len(_COLUMNS)
     try:
         with (
             report.open("rb") as stream,
             closing(load_workbook(stream, read_only=True, keep_links=False)) as book,
         ):
-            return {
-                title: {
-                    key
-                    for (key,) in book[title].iter_rows(
-                        min_row=2,
-                        min_col=len(_COLUMNS),
-                        max_col=len(_COLUMNS),
-                        values_only=True,
+            visible = {}
+            for title in _SHEETS.values():
+                if title in book.sheetnames:
+                    rows = book[title].iter_rows(
+                        min_row=2, min_col=column, max_col=column, values_only=True
                     )
-                }
-                for title in _SHEETS.values()
-                if title in book.sheetnames
-            }
+                    visible[title] = {key for (key,) in rows}
+            return visible
     except (
         FileNotFoundError,
         BadZipFile,
@@ -279,71 +265,65 @@ class CloseReports:
         self._published = {}
 
     def _read_month_snapshot(self, path: Path, market: str) -> _Month:
-        cached = self._months.get(path)
+        cached_version, cached = self._months.get(path, (None, None))
         try:
             info = trade_file_stat(path)
             version = info.st_size, info.st_mtime_ns
-            if cached is not None and cached[0] == version:
-                return cached[1]
+            if version == cached_version:
+                return cached
             month = _month_rows(path, market)
         except OSError as exc:
             if cached is None:
                 raise
             return _Month(
-                rows=cached[1].rows,
-                error=_MonthError(exc, set(_possible_shanghai_years(path))),
+                rows=cached.rows, error=exc, blocked=_possible_shanghai_years(path)
             )
         if month.error is None and not month.unfinished:
             self._months[path] = version, month
         elif cached is not None:
-            month.rows = cached[1].rows | month.rows
+            month.rows = cached.rows | month.rows
         return month
 
     def _report_path(self, year):
         return self.logs / f"close_records_{year:04d}.xlsx"
 
-    def _publish(self, year, sheets, unfinished, errors):
-        if self._published.get(year) == sheets:
-            return True
-        report = self._report_path(year)
-        try:
-            _write_report(report, sheets, unfinished.get(year))
-        except Exception as exc:
-            if isinstance(exc, MemoryError):
-                raise
-            exc.add_note(f"平仓报表未更新 {report}")
-            errors.append(exc)
-            return False
-        self._published[year] = sheets
-        return True
-
     def _publish_years(self, years, blocked, unfinished, errors):
-        pending = set(years) - blocked
+        def publish(year, sheets):
+            if self._published.get(year) == sheets:
+                return
+            report = self._report_path(year)
+            try:
+                _write_report(report, sheets, unfinished.get(year))
+            except Exception as exc:
+                if isinstance(exc, MemoryError):
+                    raise
+                exc.add_note(f"平仓报表未更新 {report}")
+                errors.append(exc)
+                blocked.add(year)
+            else:
+                self._published[year] = sheets
+
+        pending = {y: years[y] for y in sorted(years) if y not in blocked}
         while pending:
             ready = [
                 year
-                for year in sorted(pending)
-                if pending.isdisjoint(years[year].transfers)
+                for year, annual in pending.items()
+                if pending.keys().isdisjoint(annual.transfers)
             ]
             if not ready:
                 # 年份互相接收记录时，先保留原行并写入新行，再清理重复项。
-                ready = sorted(pending)
+                ready = list(pending)
                 for year in ready:
-                    if not self._publish(
-                        year, years[year].retaining_transfers(), unfinished, errors
-                    ):
-                        blocked.add(year)
+                    publish(year, pending[year].retaining_transfers())
             for year in ready:
-                pending.remove(year)
-                annual = years[year]
-                if year in blocked or not blocked.isdisjoint(annual.transfers):
+                annual = pending.pop(year)
+                if not blocked.isdisjoint(annual.transfers):
                     blocked.add(year)
-                    continue
-                if not self._publish(year, annual.sheets, unfinished, errors):
-                    blocked.add(year)
+                elif year not in blocked:
+                    publish(year, annual.sheets)
 
     def rebuild(self) -> int:
-        years: dict[int, _Year] = {}
+        years = defaultdict(_Year)
         visible = self._published.copy()
         unfinished = {}
         blocked = set()
@@ -351,22 +331,20 @@ class CloseReports:
         count = 0
         for market, title in _SHEETS.items():
             owners = {}
-            for path in sorted(
-                trade_month_paths(self.logs / market.lower() / "trades")
-            ):
+            directory = self.logs / market.lower() / "trades"
+            for path in sorted(trade_month_paths(directory)):
                 month = self._read_month_snapshot(path, market)
-                if month.error:
-                    blocked.update(month.error.years)
-                    errors.append(month.error.cause)
+                if month.error is not None:
+                    blocked.update(month.blocked)
+                    errors.append(month.error)
                 if month.unfinished:
                     for year in _possible_shanghai_years(path):
                         unfinished[year] = path
                 for key, (year, row) in month.rows.items():
-                    if year not in years:
-                        years[year] = _Year()
+                    annual = years[year]
                     owner = owners.setdefault(key, year)
                     if owner == year:
-                        years[year].sheets[title].setdefault(key, row)
+                        annual.sheets[title].setdefault(key, row)
                         continue
                     if year in blocked:
                         continue
@@ -378,9 +356,7 @@ class CloseReports:
                             blocked.add(year)
                             continue
                     if key in visible[year].get(title, ()):
-                        years[year].transfers.setdefault(owner, []).append(
-                            (title, key, row)
-                        )
+                        annual.transfers[owner].append((title, key, row))
             count += len(owners)
 
         self._publish_years(years, blocked, unfinished, errors)

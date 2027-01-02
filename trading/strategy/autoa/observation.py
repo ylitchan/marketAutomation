@@ -6,23 +6,23 @@ from trading.domain.position import OrderSide, StrategyTag
 from trading.strategy.indicators import sample_probability
 
 VOLUME_CHEB_REQUIRED_HISTORY = 20
-VOLUME_CHEB_SAMPLE_START_OFFSET = -20
-VOLUME_CHEB_SAMPLE_END_OFFSET = -5
+VOLUME_CHEB_SAMPLE = slice(-VOLUME_CHEB_REQUIRED_HISTORY, -5)
 CHEBYSHEV_EXTREME_THRESHOLD = 0.01
 
 
 def update_stock_observation(obs, bars):
     if not bars or bars.lows[-1] <= 0 or math.isnan(bars.lows[-1]):
         return obs, False
-    if StrategyTag.BZ in obs.strategy:
+    already_bz = StrategyTag.BZ in obs.strategy
+    if already_bz:
         obs = obs.model_copy(update={"price": min(obs.price, bars.lows[-1])})
     volume = bars.volumes[-1]
     if len(bars) < VOLUME_CHEB_REQUIRED_HISTORY or not (
         bars.price > bars.opens[-1] > bars.highs[-2]
-        and volume >= max(bars.volumes[VOLUME_CHEB_SAMPLE_END_OFFSET:])
+        and volume >= max(bars.volumes[VOLUME_CHEB_SAMPLE.stop :])
     ):
         return obs, False
-    sample = bars.volumes[VOLUME_CHEB_SAMPLE_START_OFFSET:VOLUME_CHEB_SAMPLE_END_OFFSET]
+    sample = bars.volumes[VOLUME_CHEB_SAMPLE]
     stats = sample_probability(sample, volume, pandas_sample=True)
     triggered = (
         stats["deviation"] > 0
@@ -34,7 +34,7 @@ def update_stock_observation(obs, bars):
                 "price": bars.lows[-1],
                 "bz_reference_high": bars.highs[-2],
                 "strategy": obs.strategy
-                if StrategyTag.BZ in obs.strategy
+                if already_bz
                 else (*obs.strategy, StrategyTag.BZ),
             }
         )

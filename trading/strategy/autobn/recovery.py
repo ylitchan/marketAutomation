@@ -19,7 +19,7 @@ def reconcile_positions(data, snapshot: AccountPositions | None, state, now):
     if snapshot is None:
         return StatePatch()
     actual = {(row["symbol"], row["positionSide"]): row for row in snapshot.rows}
-    changes = []
+    changes = {}
     observations = []
     confirmed_flat = []
     verified_held = []
@@ -32,7 +32,6 @@ def reconcile_positions(data, snapshot: AccountPositions | None, state, now):
     sides.update(
         (symbol, held.position_side) for symbol, held in state.positions.items()
     )
-    restored = {}
     for symbol, side in sides.items():
         held = state.positions.get(symbol)
         waiting = state.pending_holdings.get(symbol)
@@ -47,26 +46,24 @@ def reconcile_positions(data, snapshot: AccountPositions | None, state, now):
                     observations.append((symbol, obs))
             continue
         entry = positive_number(row.get("entryPrice"))
+        pending_cost = held is not None and held.pending_cost is not None
         if (
             waiting is not None
             or symbol in state.pending_sides
-            or (
-                held is not None and held.pending_cost is not None and entry is not None
-            )
+            or (pending_cost and entry is not None)
         ):
             verified_held.append((symbol, verified_holding(row)))
         if held is None and waiting is not None:
-            restored[symbol] = resume_holding(waiting.position, entry)
-            changes.append((symbol, restored[symbol]))
+            changes[symbol] = resume_holding(waiting.position, entry)
         elif (
             held is not None
             and entry is not None
-            and (held.pending_cost is not None or entry != held.entry_price)
+            and (pending_cost or entry != held.entry_price)
         ):
-            changes.append((symbol, with_account_entry(held, entry)))
+            changes[symbol] = with_account_entry(held, entry)
     pending_recovery = {}
     for symbol, side in actual:
-        held = restored.get(symbol) or state.positions.get(symbol)
+        held = changes.get(symbol) or state.positions.get(symbol)
         if held is None or held.position_side.value != side:
             pending_recovery[symbol] = side if symbol not in pending_recovery else None
     for symbol, side in pending_recovery.items():
@@ -76,7 +73,7 @@ def reconcile_positions(data, snapshot: AccountPositions | None, state, now):
         if symbol not in pending_recovery and snapshot.verified(symbol):
             data.resolve_position_recovery(symbol)
     return StatePatch(
-        positions=tuple(changes),
+        positions=tuple(changes.items()),
         observations=tuple(observations),
         confirmed_flat=tuple(confirmed_flat),
         verified_held=tuple(verified_held),
@@ -90,15 +87,10 @@ async def recover_position(strategy, symbol, bars, state, context):
         waiting = state.pending_holdings.get(symbol)
         if waiting is not None:
             previous = waiting.position
-            matching = next(
-                (
-                    row
-                    for row in rows
-                    if row["positionSide"] == previous.position_side.value
-                ),
-                None,
-            )
-            if matching is None:
+            for matching in rows:
+                if matching["positionSide"] == previous.position_side.value:
+                    break
+            else:
                 if not rows:
                     strategy.data.resolve_position_recovery(symbol)
                 obs = state.observations.get(symbol)
@@ -158,19 +150,10 @@ async def recover_position(strategy, symbol, bars, state, context):
             f"{symbol} 实际仓位已重建为N；使用当前风控基准，未知历史DCA/止盈次数不回填"
         )
         if latest is not None and latest.value <= threshold:
-            return Decision(
-                patch,
-                TradeIntent(
-                    ActionKind.CLOSE,
-                    symbol,
-                    held.model_copy(update={"close_reason": "OI止损"}),
-                    bars.price,
-                    atr,
-                ),
-                inputs=DecisionInputs(
-                    atr, oi_5m=latest, recovered_oi_threshold=threshold
-                ),
-            )
+            closing = held.model_copy(update={"close_reason": "OI止损"})
+            intent = TradeIntent(ActionKind.CLOSE, symbol, closing, bars.price, atr)
+            inputs = DecisionInputs(atr, oi_5m=latest, recovered_oi_threshold=threshold)
+            return Decision(patch, intent, inputs=inputs)
         return Decision(patch)
     except Exception as error:
         strategy.data.logger.error(

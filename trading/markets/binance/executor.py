@@ -1,7 +1,8 @@
 import asyncio
 import math
 from dataclasses import replace
-from decimal import ROUND_DOWN, Decimal, InvalidOperation
+from decimal import Decimal
+from fractions import Fraction
 
 from binance_common.errors import (
     BadRequestError,
@@ -29,13 +30,33 @@ from trading.markets.binance.gateway import (
     DispatchExpired,
     OrderDispatch,
 )
-from trading.markets.binance.records import error_code, verified_holding
+from trading.markets.binance.records import (
+    MarketLimits,
+    error_code,
+    exchange_decimal,
+    verified_holding,
+)
 from trading.strategy.autobn.management import profit_stage
 from trading.strategy.protection import (
     crosses_add_threshold,
     oi_stop_enabled,
     price_stop_hit,
 )
+
+_UNKNOWN = ExecutionResult(ExecutionStatus.UNKNOWN)
+_FAILED = ExecutionResult(ExecutionStatus.FAILED)
+
+
+def _unfilled(response):
+    # 拒单可省略成交量；撤销和过期也可能部分成交，必须明确返回零。
+    default = 0 if response["status"] == "REJECTED" else None
+    if exchange_decimal(response.get("executedQty", default)) != 0:
+        return _UNKNOWN
+    if any(
+        exchange_decimal(response.get(key, 0)) != 0 for key in ("cumQuote", "avgPrice")
+    ):
+        return _UNKNOWN
+    return _FAILED
 
 
 class BinanceExecutor(TradeExecutor):
@@ -59,6 +80,10 @@ class BinanceExecutor(TradeExecutor):
             -2026,
             -2027,
             -2028,
+            -4004,
+            -4005,
+            -4023,
+            -4164,
         }
     )
     RISK_PER_TRADE = 0.1
@@ -72,244 +97,293 @@ class BinanceExecutor(TradeExecutor):
         self.leverage, self.health4open = leverage, health4open
         self._missing_orders: dict[str, str] = {}
 
-    def close_quantity(self, symbol, amount, ratio, precision):
-        if precision is None:
-            if ratio == 1:
-                return amount
-            self.logger.warning(f"{symbol} 缺少精度，暂缓部分平仓")
+    def _limits(self, symbol):
+        lookup = getattr(self.market_data, "market_limits", None)
+        limits = lookup(symbol) if lookup else None
+        if isinstance(limits, MarketLimits):
+            return limits
+        return MarketLimits(precision=self.market_data.precision(symbol))
+
+    @staticmethod
+    def _remaining_notional(raw, positions, price):
+        cap = exchange_decimal(raw)
+        if cap is None or cap <= 0:
             return None
-        return float(
-            Decimal(str(amount * ratio)).quantize(precision, rounding=ROUND_DOWN)
-        )
+        if not positions:
+            return cap
+        # 同向仓位只扣一次，账户名义价值和最新标记价估值取较大者。
+        row = positions[0]
+        reported = exchange_decimal(row.get("notional", 0))
+        amount = exchange_decimal(row.get("positionAmt", 0))
+        if reported is None or amount is None or not (reported or amount):
+            return None
+        return cap - max(abs(reported), abs(amount) * price)
+
+    def _increase_sizes(self, held, mark, equity, available, limits):
+        def target(number):
+            price, capital = number(mark), number(equity)
+            loss_gap = abs(price - number(held.stop_loss))
+            profit_gap = abs(number(held.take_profit) - price)
+            loss = capital * number(self.RISK_PER_TRADE) / loss_gap
+            profit = capital * number(self.TARGET_PROFIT_RATIO) / profit_gap
+            cap = number(available) * number(self.MAX_POSITION_RATIO) / price
+            return min((loss + profit) / 2, cap)
+
+        exact = target(lambda value: Fraction(str(value)))
+        step = limits.step or limits.precision
+        aligned = (exact // Fraction(step)) * step
+        previous = limits.original_size(target(float))
+        if previous is None:
+            return aligned, aligned
+        # 两种舍入都不能放大委托，也不能靠少算一步绕过交易所上限。
+        return min(previous, aligned), max(previous, aligned)
 
     def _close_ratio(self, amount, ratio, price):
         return 1 if amount * ratio * price < self.MIN_NOTIONAL else ratio
 
+    def _healthy(self, account, rows, notional):
+        margin = account.get("maintenance")
+        if margin is None:
+            rate = Fraction(str(self.MAINTENANCE_MARGIN_RATE))
+            margin = Fraction(notional) * rate
+            for row in rows:
+                reported = "maintMargin" in row
+                amount = exchange_decimal(
+                    row.get("maintMargin" if reported else "notional")
+                )
+                if not amount or (reported and amount < 0):
+                    return False
+                margin += Fraction(amount) if reported else abs(Fraction(amount)) * rate
+        elif isinstance(margin, bool) or not 0 <= margin < math.inf:
+            return False
+        else:
+            margin = Fraction(str(margin))
+        equity = Fraction(str(account["equity"]))
+        return round(max(0, 1 - margin / equity) * 100) >= self.health4open
+
     async def prepare(self, intent, *, on_holding=None, expected_holding=None):
         try:
             if intent.kind == ActionKind.CLOSE:
-                amount_price = await self.gateway.position_amount(
-                    intent.symbol, intent.position.position_side.value
-                )
-                if amount_price is None:
-                    self.logger.warning(f"{intent.symbol}查询持仓数量失败")
-                    return None
-                amount, entry = amount_price
-                if not amount:
-                    return PreparedOrder(
-                        intent, 0, intent.price, entry, no_position=True
-                    )
-                evidence = VerifiedHolding(
-                    quantity=amount, entry_price=positive_number(entry)
-                )
-                if expected_holding is not None and evidence != expected_holding:
-                    return None
-                if on_holding is not None:
-                    on_holding(evidence)
-                ratio = self._close_ratio(amount, intent.ratio, intent.price)
-                precision = self.market_data.precision(intent.symbol)
-                quantity = self.close_quantity(intent.symbol, amount, ratio, precision)
-                if quantity is None or quantity <= 0:
-                    return None
-                return PreparedOrder(
-                    intent,
-                    quantity,
-                    intent.price,
-                    entry if entry > 0 else intent.position.entry_price,
-                    ratio,
-                    close_account_entry=positive_number(entry)
-                    if intent.position.pending_cost
-                    else None,
-                    quantity_step=float(precision) if precision is not None else None,
-                )
-            position = intent.position
-            if intent.kind == ActionKind.ADD and (
-                position.pending_cost is not None
-                or positive_number(intent.atr) is None
-                or positive_number(intent.price) is None
-            ):
-                return None
-            precision = self.market_data.precision(intent.symbol)
-            if (
-                precision is None
-                or not 0 < position.stop_loss < math.inf
-                or not 0 < position.take_profit < math.inf
-            ):
-                return None
-            rows = await self.gateway.positions()
-            symbol_positions = [p for p in rows if p.get("symbol") == intent.symbol]
-            if intent.kind == ActionKind.OPEN and symbol_positions:
-                self.market_data.require_position_recovery(intent.symbol)
-                self.logger.error(
-                    f"{intent.symbol} 账户已有持仓但本地无对应策略记录，拒绝重复开仓；需要恢复策略状态"
-                )
-                return None
-            if len(symbol_positions) > 1:
-                self.market_data.require_position_recovery(intent.symbol)
-                self.logger.warning(
-                    f"{intent.symbol} 存在双向仓位，取消加仓并等待账户核对"
-                )
-                return None
-            if intent.kind == ActionKind.ADD:
-                if (
-                    not symbol_positions
-                    or symbol_positions[0]["positionSide"]
-                    != position.position_side.value
-                ):
-                    if symbol_positions:
-                        self.market_data.require_position_recovery(intent.symbol)
-                    self.logger.warning(
-                        f"{intent.symbol} 已确认对应方向无持仓，取消加仓并清理本地旧记录"
-                    )
-                    return PreparedOrder(
-                        intent, 0, intent.price, position.entry_price, no_position=True
-                    )
-                entry = positive_number(symbol_positions[0].get("entryPrice"))
-                if entry is None or not crosses_add_threshold(
-                    position.position_side, intent.price, entry, intent.atr
-                ):
-                    self.logger.warning(
-                        f"{intent.symbol} 最新账户均价无效或不满足加仓条件，取消加仓"
-                    )
-                    return None
-                evidence = verified_holding(symbol_positions[0])
-                if expected_holding is not None and evidence != expected_holding:
-                    return None
-                if on_holding is not None:
-                    on_holding(evidence)
-            account, mark = await asyncio.gather(
-                self.gateway.account(),
-                self.gateway.call(
-                    self.gateway.market_client.rest_api.mark_price, symbol=intent.symbol
-                ),
-            )
-            if account["available"] <= 0 or not mark:
-                return None
-            raw_price = mark["markPrice"]
-            if isinstance(raw_price, bool):
-                return None
-            price = float(raw_price)
-            direction = 1 if position.position_side == PositionSide.LONG else -1
-            sl_gap = direction * (price - position.stop_loss)
-            tp_gap = direction * (position.take_profit - price)
-            if not (sl_gap > 0 and tp_gap > 0):
-                self.logger.warning(
-                    f"{intent.symbol}标记价不在止损与止盈之间，取消本次开仓或加仓"
-                )
-                return None
-            amount_raw = (
-                account["equity"] * self.RISK_PER_TRADE / sl_gap
-                + account["equity"] * self.TARGET_PROFIT_RATIO / tp_gap
-            ) / 2
-            max_amount = account["available"] * self.MAX_POSITION_RATIO / price
-            if amount_raw > max_amount:
-                amount_raw = max_amount
-            quantity = float(
-                Decimal(str(amount_raw)).quantize(precision, rounding=ROUND_DOWN)
-            )
-            notional = quantity * price
-            if (
-                notional < self.MIN_NOTIONAL
-                or notional / self.leverage > account["available"]
-            ):
-                return None
-            maintenance = sum(
-                float(
-                    p.get("maintMargin", 0)
-                    or abs(float(p.get("notional", 0) or 0))
-                    * self.MAINTENANCE_MARGIN_RATE
-                )
-                for p in rows
-            )
-            if not account["maintenance"]:
-                maintenance += notional * self.MAINTENANCE_MARGIN_RATE
-            equity = account["equity"]
-            health = (
-                100
-                if maintenance == 0 and equity >= 0
-                else 0
-                if equity <= 0
-                else round(min(100, max(0, (1 - maintenance / equity) * 100)))
-            )
-            if health < self.health4open:
-                return None
-            leverage = await self.gateway.change_leverage(intent.symbol, self.leverage)
-            return PreparedOrder(
-                intent,
-                quantity,
-                price,
-                position.entry_price,
-                leverage=leverage.get("leverage", self.leverage),
-                account_equity=equity,
-                notional=notional,
-                quantity_step=float(precision),
-            )
+                return await self._prepare_close(intent, on_holding, expected_holding)
+            return await self._prepare_increase(intent, on_holding, expected_holding)
         except (Error, OSError) as error:
             self.logger.warning(
                 f"{intent.symbol}交易准备失败 type={type(error).__name__} code={error_code(error)}"
             )
-            return None
         except Exception:
             self.logger.exception(f"{intent.symbol}交易准备失败")
+        return None
+
+    async def _prepare_close(self, intent, on_holding, expected):
+        symbol, held = intent.symbol, intent.position
+        actual = await self.gateway.position_amount(symbol, held.position_side.value)
+        if actual is None:
+            self.logger.warning(f"{symbol}查询持仓数量失败")
             return None
+        amount, entry = actual
+        if not amount:
+            return PreparedOrder(intent, 0, intent.price, entry, no_position=True)
+        evidence = VerifiedHolding(quantity=amount, entry_price=positive_number(entry))
+        if expected is not None and evidence != expected:
+            return None
+        if on_holding is not None:
+            on_holding(evidence)
+        ratio = self._close_ratio(amount, intent.ratio, intent.price)
+        limits = self._limits(symbol)
+        step = limits.step or limits.precision
+        size = Decimal(str(amount))
+        if ratio != 1:
+            if not step:
+                self.logger.warning(f"{symbol} 缺少精度，暂缓部分平仓")
+                return None
+            size = limits.original_size(amount * ratio)
+            if size is None:
+                target = Fraction(str(amount)) * Fraction(str(ratio))
+                size = (target // Fraction(step)) * step
+            if size <= 0:
+                self.logger.warning(f"{symbol} 部分平仓不足一个步长")
+                return None
+        if (
+            not limits.min_qty <= size <= limits.max_qty
+            or size * Decimal(str(intent.price)) > limits.max_notional
+            or not limits.on_grid(size)
+        ):
+            self.logger.warning(
+                f"{symbol}平仓数量{size}不符合交易所限制，仍按原量尝试，可能被拒"
+            )
+        quantity = float(size) if step else amount
+        return PreparedOrder(
+            intent,
+            quantity,
+            intent.price,
+            entry if entry > 0 else held.entry_price,
+            ratio,
+            close_account_entry=evidence.entry_price if held.pending_cost else None,
+            quantity_step=float(step) if step is not None else None,
+        )
+
+    async def _prepare_increase(self, intent, on_holding, expected):
+        symbol, held = intent.symbol, intent.position
+        adding = intent.kind == ActionKind.ADD
+        if adding and (
+            held.pending_cost is not None
+            or not positive_number(intent.atr)
+            or not positive_number(intent.price)
+        ):
+            return None
+        limits = self._limits(symbol)
+        step = limits.step or limits.precision
+        if (
+            not limits.valid
+            or not step
+            or not (0 < held.stop_loss < math.inf and 0 < held.take_profit < math.inf)
+        ):
+            return None
+        rows = await self.gateway.positions()
+        active = [row for row in rows if row.get("symbol") == symbol]
+        if active and (not adding or len(active) > 1):
+            self.market_data.require_position_recovery(symbol)
+            if adding:
+                self.logger.warning(f"{symbol} 存在双向仓位，取消加仓并等待账户核对")
+            else:
+                self.logger.error(
+                    f"{symbol} 账户已有持仓但本地无对应策略记录，拒绝重复开仓；需要恢复策略状态"
+                )
+            return None
+        if adding:
+            if not active or active[0]["positionSide"] != held.position_side.value:
+                if active:
+                    self.market_data.require_position_recovery(symbol)
+                self.logger.warning(
+                    f"{symbol} 已确认对应方向无持仓，取消加仓并清理本地旧记录"
+                )
+                return PreparedOrder(
+                    intent, 0, intent.price, held.entry_price, no_position=True
+                )
+            evidence = verified_holding(active[0])
+            if evidence.entry_price is None or not crosses_add_threshold(
+                held.position_side, intent.price, evidence.entry_price, intent.atr
+            ):
+                self.logger.warning(
+                    f"{symbol} 最新账户均价无效或不满足加仓条件，取消加仓"
+                )
+                return None
+            if expected is not None and evidence != expected:
+                return None
+            if on_holding is not None:
+                on_holding(evidence)
+        api = self.gateway.market_client.rest_api
+        account, mark = await asyncio.gather(
+            self.gateway.account(), self.gateway.call(api.mark_price, symbol=symbol)
+        )
+        available, equity = account["available"], account["equity"]
+        price = positive_number(mark["markPrice"]) if mark else None
+        if (
+            not price
+            or not 0 < available < math.inf
+            or not 0 < equity < math.inf
+            or account.get("status", "NORMAL") != "NORMAL"
+        ):
+            return None
+        low, high = held.stop_loss, held.take_profit
+        if held.position_side == PositionSide.SHORT:
+            low, high = high, low
+        if not low < price < high:
+            self.logger.warning(f"{symbol}标记价不在止损与止盈之间，取消本次开仓或加仓")
+            return None
+        mark_price = Decimal(str(mark["markPrice"]))
+        size, ceiling = self._increase_sizes(
+            held, mark_price, equity, available, limits
+        )
+        value, upper_value = size * mark_price, ceiling * mark_price
+        if not (
+            limits.min_qty <= size
+            and ceiling <= limits.max_qty
+            and max(self.MIN_NOTIONAL, limits.min_notional) <= value
+            and upper_value <= limits.max_notional
+        ):
+            self.logger.warning(f"{symbol}数量或名义价值不满足下单限制，取消开仓或加仓")
+            return None
+        quantity = float(size)
+        notional = float(value) if limits.step else quantity * price
+        if (
+            not math.isfinite(notional)
+            or Decimal(str(quantity)) != size
+            or notional / self.leverage > available
+            or not self._healthy(account, rows, value)
+        ):
+            return None
+        leverage = await self.gateway.change_leverage(symbol, self.leverage)
+        if (
+            leverage.get("symbol", symbol) != symbol
+            or leverage.get("leverage") != self.leverage
+        ):
+            self.logger.warning(f"{symbol}杠杆回报不符，取消开仓或加仓")
+            return None
+        if "maxNotionalValue" in leverage:
+            room = self._remaining_notional(
+                leverage["maxNotionalValue"], active, mark_price
+            )
+            if room is None or upper_value > room:
+                self.logger.warning(f"{symbol}杠杆额度无效或不足，取消开仓或加仓")
+                return None
+        return PreparedOrder(
+            intent,
+            quantity,
+            price,
+            held.entry_price,
+            leverage=self.leverage,
+            account_equity=float(equity) if isinstance(equity, Decimal) else equity,
+            notional=notional,
+            quantity_step=float(step),
+        )
 
     @staticmethod
     def _response_result(order, response):
+        if not isinstance(response, dict):
+            return _UNKNOWN
         intent = order.intent
-        position = intent.position
-        side = (
-            position.close_side
-            if intent.kind == ActionKind.CLOSE
-            else position.open_side
-        )
         expected = {
             "clientOrderId": order.client_order_id,
             "symbol": intent.symbol,
-            "positionSide": position.position_side.value,
-            "side": side.value,
+            "positionSide": intent.position.position_side.value,
+            "side": intent.order_side.value,
         }
-        if any(
-            key in response and response[key] != value
-            for key, value in expected.items()
-        ):
-            return ExecutionResult(ExecutionStatus.UNKNOWN)
+        if any(response.get(key, value) != value for key, value in expected.items()):
+            return _UNKNOWN
         status = response.get("status")
         raw_quantity = response.get("executedQty")
-        quantity = positive_number(raw_quantity)
-        if status in ("CANCELED", "EXPIRED", "EXPIRED_IN_MATCH") and quantity is None:
-            try:
-                if Decimal(str(raw_quantity)).is_zero():
-                    return ExecutionResult(ExecutionStatus.FAILED)
-            except InvalidOperation:
-                pass
-            return ExecutionResult(ExecutionStatus.UNKNOWN)
-        if status in ("FILLED", "CANCELED", "EXPIRED", "EXPIRED_IN_MATCH"):
-            fill = positive_number(response.get("avgPrice"))
-            if fill is None and quantity:
-                quote = positive_number(response.get("cumQuote"))
-                if quote:
-                    fill = positive_number(quote / quantity)
-            return ExecutionResult(
-                ExecutionStatus.FILLED,
-                quantity or order.quantity,
-                order.price,
-                order.entry_price,
-                order.ratio,
-                response.get("origQty", order.quantity),
-                executed_quantity=quantity,
-                fill_price=fill,
-                exchange_order_id=positive_integer(response.get("orderId")),
-                exchange_update_ms=positive_integer(response.get("updateTime")),
-                fully_executed=(
-                    status == "FILLED"
-                    and quantity == order.quantity
-                    and positive_number(response.get("origQty", order.quantity))
-                    == order.quantity
-                ),
-            )
         if status == "REJECTED":
-            return ExecutionResult(ExecutionStatus.FAILED)
-        return ExecutionResult(ExecutionStatus.UNKNOWN)
+            return _unfilled(response)
+        filled = status == "FILLED"
+        if not filled and status not in ("CANCELED", "EXPIRED", "EXPIRED_IN_MATCH"):
+            return _UNKNOWN
+        quantity = positive_number(raw_quantity)
+        if not filled and quantity is None:
+            return _unfilled(response)
+        fill = positive_number(response.get("avgPrice"))
+        if fill is None and quantity:
+            quote = positive_number(response.get("cumQuote"))
+            if quote:
+                fill = positive_number(quote / quantity)
+        original = response.get("origQty", order.quantity)
+        return ExecutionResult(
+            ExecutionStatus.FILLED,
+            quantity or order.quantity,
+            order.price,
+            order.entry_price,
+            order.ratio,
+            original,
+            executed_quantity=quantity,
+            fill_price=fill,
+            exchange_order_id=positive_integer(response.get("orderId")),
+            exchange_update_ms=positive_integer(response.get("updateTime")),
+            fully_executed=(
+                filled
+                and quantity == order.quantity
+                and positive_number(original) == order.quantity
+            ),
+        )
 
     @property
     def signal_revision(self):
@@ -395,53 +469,34 @@ class BinanceExecutor(TradeExecutor):
         intent = order.intent
         if order.no_position:
             return ExecutionResult(ExecutionStatus.NO_POSITION, remaining_quantity=0)
-        side = (
-            intent.position.close_side
-            if intent.kind == ActionKind.CLOSE
-            else intent.position.open_side
-        )
         try:
             response = await self.gateway.submit(
                 intent.symbol,
-                side.value,
+                intent.order_side.value,
                 intent.position.position_side.value,
                 order.quantity,
                 order.client_order_id,
                 dispatch=dispatch,
             )
+            result = self._response_result(order, response)
+            if result.status != ExecutionStatus.UNKNOWN:
+                return result
         except ClockRejection:
             return ExecutionResult(ExecutionStatus.REVALIDATE)
-        except DispatchExpired:
-            self.logger.warning(f"{intent.symbol}派发前条件失效，取消提交")
-            return ExecutionResult(ExecutionStatus.FAILED)
-        except asyncio.CancelledError:
-            self.logger.warning(f"{intent.symbol}提交已取消，先查询订单确认结果")
-            return await self.reconcile(order, immediate=True)
-        except Exception as error:
+        except DispatchExpired as error:
+            self.logger.warning(
+                f"{intent.symbol}派发前中止 type={type(error.__cause__ or error).__name__}，持仓状态保持"
+            )
+            return _FAILED
+        except (Exception, asyncio.CancelledError) as error:
             if self._definite_rejection(error):
                 self.logger.warning(
                     f"{intent.symbol}订单明确拒绝 code:{error_code(error)}，持仓状态保持"
                 )
-                return ExecutionResult(ExecutionStatus.FAILED)
+                return _FAILED
             self.logger.warning(
                 f"{intent.symbol}订单结果待确认({type(error).__name__})，禁止重新提交"
             )
-            return await self.reconcile(order, immediate=True)
-        try:
-            result = self._response_result(order, response)
-        except (
-            TypeError,
-            AttributeError,
-            KeyError,
-            ValueError,
-            ArithmeticError,
-        ) as error:
-            self.logger.warning(
-                f"{intent.symbol}订单回报无法解析:{type(error).__name__}"
-            )
-        else:
-            if result.status != ExecutionStatus.UNKNOWN:
-                return result
         return await self.reconcile(order, immediate=True)
 
     @classmethod
@@ -474,29 +529,28 @@ class BinanceExecutor(TradeExecutor):
         try:
             response = await self.gateway.query_order(symbol, client_id)
             return self._response_result(order, response)
-        except BadRequestError as error:
-            if not immediate and client_id and error_code(error) == -2013:
-                if previous != client_id:
-                    self._missing_orders[symbol] = client_id
-                else:
-                    try:
-                        if await self.gateway.confirm_no_exposure(symbol):
-                            self.logger.warning(
-                                f"{symbol}连续查无原单且已确认无挂单、无仓位"
-                            )
-                            return ExecutionResult(ExecutionStatus.ABSENT)
-                    except Exception as check_error:
-                        self.logger.warning(
-                            f"{symbol}挂单或仓位复核失败:{type(check_error).__name__}"
-                        )
-            self.logger.warning(
-                f"{symbol}订单查询未完成 code:{error_code(error)}，保留待确认状态"
-            )
         except Exception as error:
+            code = error_code(error)
             self.logger.warning(
-                f"{symbol}订单查询未完成:{type(error).__name__}，保留待确认状态"
+                f"{symbol}订单查询未完成 type={type(error).__name__} code={code}"
             )
-        return ExecutionResult(ExecutionStatus.UNKNOWN)
+            if (
+                immediate
+                or not client_id
+                or not isinstance(error, BadRequestError)
+                or code != -2013
+            ):
+                return _UNKNOWN
+        if previous != client_id:
+            self._missing_orders[symbol] = client_id
+            return _UNKNOWN
+        try:
+            if await self.gateway.confirm_no_exposure(symbol):
+                self.logger.warning(f"{symbol}连续查无原单且已确认无挂单、无仓位")
+                return ExecutionResult(ExecutionStatus.ABSENT)
+        except Exception as error:
+            self.logger.warning(f"{symbol}挂单或仓位复核失败:{type(error).__name__}")
+        return _UNKNOWN
 
     async def complete_result(self, order, result):
         if order.intent.kind == ActionKind.OPEN or not result.filled:

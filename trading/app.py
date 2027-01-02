@@ -28,29 +28,26 @@ def create_engine(market, *, state_file=None, gateway=None):
     logger = logging.getLogger(f"{market}.{time.monotonic_ns()}")
     logger.setLevel(logging.INFO)
     http = HttpSession()
+    notifications = Notifications(http, logger)
     if market == "AUTOBN":
         gateway = gateway or BinanceGateway()
         data = BinanceMarketData(gateway, logger)
-        strategy = AUTOBN(data)
-        executor = BinanceExecutor(gateway, data, logger)
-    elif market == "AUTOA":
-        data = AshareMarketData(http, logger)
-        strategy = AUTOA(data)
-        executor = AshareExecutor()
-    else:
-        raise ValueError(f"未知市场:{market}")
-    state = TradingState(market, state_file or STATE_FILES[market])
-    notifications = Notifications(http, logger)
-    if market == "AUTOBN":
         data.set_disconnect_notifier(
             lambda message: notifications.send(
                 TradeNotification("币安K线WS连接异常", message), channel="pushplus"
             )
         )
+        strategy = AUTOBN(data)
+        executor = BinanceExecutor(gateway, data, logger)
+    elif market == "AUTOA":
+        strategy = AUTOA(AshareMarketData(http, logger))
+        executor = AshareExecutor()
+    else:
+        raise ValueError(f"未知市场:{market}")
     return TradingEngine(
         strategy,
         executor,
-        state,
+        TradingState(market, state_file or STATE_FILES[market]),
         notifications,
         http,
         logger,
@@ -75,15 +72,16 @@ async def main():
         )
     else:
         engines.append(stock)
+    logger = logging.getLogger("AutoTrade")
     shutdown = asyncio.Event()
     loop = asyncio.get_running_loop()
 
     def handle_exit_signal(signum, _frame):
-        logging.getLogger("AutoTrade").info(f"退出信号:{signum}")
+        logger.info(f"退出信号:{signum}")
         loop.call_soon_threadsafe(shutdown.set)
 
-    signal.signal(signal.SIGINT, handle_exit_signal)
-    signal.signal(signal.SIGTERM, handle_exit_signal)
+    for signum in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(signum, handle_exit_signal)
     histories = tuple(engine.state.history for engine in engines)
     await asyncio.gather(
         live.executor.gateway.clock.sync(), *(history.flush() for history in histories)
@@ -99,7 +97,7 @@ async def main():
         try:
             scheduler.shutdown(wait=False)
         except Exception:
-            logging.getLogger("AutoTrade").exception("停止调度失败")
+            logger.exception("停止调度失败")
         results = await asyncio.gather(
             *(e.close() for e in engines), return_exceptions=True
         )
@@ -107,4 +105,4 @@ async def main():
         await maintenance
         for result in results:
             if isinstance(result, BaseException):
-                logging.getLogger("AutoTrade").error(f"退出清理失败:{result}")
+                logger.error(f"退出清理失败:{result}")

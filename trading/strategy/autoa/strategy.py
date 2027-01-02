@@ -1,7 +1,7 @@
 """A 股的交易日、观察池维护和模拟交易规则。"""
 
 import asyncio
-import datetime
+from datetime import UTC, datetime
 
 import pandas as pd
 
@@ -9,12 +9,7 @@ from trading.domain.decision import Decision
 from trading.domain.observation import Observation
 from trading.domain.position import OrderSide, StrategyTag
 from trading.domain.state import StatePatch
-from trading.strategy.autoa.entry import stock_entry
-from trading.strategy.autoa.management import manage_stock, stock_after_add
-from trading.strategy.autoa.observation import (
-    stock_observation_after_close,
-    update_stock_observation,
-)
+from trading.strategy.autoa import entry, management, observation
 from trading.strategy.base import MarketStrategy
 
 
@@ -26,14 +21,14 @@ class AUTOA(MarketStrategy):
     DAILY_MINUTE = 6
     OBSERVATION_TIMEOUT_SECONDS = 30 * 86400
     ATR_PERIOD = 5
-    observation_after_close = staticmethod(stock_observation_after_close)
-    position_after_add = staticmethod(stock_after_add)
+    observation_after_close = staticmethod(observation.stock_observation_after_close)
+    position_after_add = staticmethod(management.stock_after_add)
 
     async def evaluate_signal(self, symbol, bars, state, context):
-        return stock_entry(symbol, bars, state, context, self.calculate_atr)
+        return entry.stock_entry(symbol, bars, state, context, self.calculate_atr)
 
     async def manage_position(self, symbol, bars, state, context):
-        return manage_stock(symbol, bars, state, context, self.calculate_atr)
+        return management.manage_stock(symbol, bars, state, context, self.calculate_atr)
 
     async def prepare_cycle(self, now, state):
         return await self.data.context(now), StatePatch()
@@ -73,12 +68,9 @@ class AUTOA(MarketStrategy):
             return Decision(patch, proceed=False)
         if now - obs.timestamp > self.OBSERVATION_TIMEOUT_SECONDS:
             return Decision(StatePatch(observations=((symbol, None),)), proceed=False)
-        if (
-            datetime.datetime.fromtimestamp(now, datetime.UTC).date()
-            == datetime.datetime.fromtimestamp(obs.timestamp, datetime.UTC).date()
-        ):
-            return Decision(patch, proceed=False)
-        return Decision(patch)
+        today = datetime.fromtimestamp(now, UTC).date()
+        observed = datetime.fromtimestamp(obs.timestamp, UTC).date()
+        return Decision(patch, proceed=today != observed)
 
     async def refresh_universe(self, now, state):
         pool, context = await self.data.limit_up_pool(now)
@@ -95,7 +87,7 @@ class AUTOA(MarketStrategy):
                     obs = state.observations.get(code)
                     if obs:
                         if StrategyTag.BZ in obs.strategy:
-                            obs, _ = update_stock_observation(obs, bars)
+                            obs, _ = observation.update_stock_observation(obs, bars)
                         obs = obs.model_copy(update={"timestamp": now.timestamp()})
                     else:
                         obs = Observation(

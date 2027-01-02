@@ -1,10 +1,11 @@
 """单个后台任务从已发布的日志生成报表、归档历史行情，不持有市场扫描锁。"""
 
 import asyncio
-import datetime as dt
 import logging
+from contextlib import suppress
+from datetime import date
 
-from trading.clock import MARKET_TIMEZONE
+from trading.clock import market_time
 from trading.history.archive import archive_market_history
 from trading.history.report import CloseReports
 from trading.history.writer import TradeHistory
@@ -20,7 +21,7 @@ class HistoryMaintenance:
         self._reported = None
         self._archive_day = None
 
-    async def refresh(self, today: dt.date):
+    async def refresh(self, today: date):
         # 记录开始读取时的版本。写表期间新发布的平仓由下轮处理。
         revisions = tuple(history.close_revision for history in self.histories)
         if self._reported != revisions:
@@ -31,21 +32,19 @@ class HistoryMaintenance:
             else:
                 self._reported = revisions
 
-        if self._archive_day != today:
-            self._archive_day = today
-            for history in self.histories:
-                try:
-                    await asyncio.to_thread(
-                        archive_market_history, history.root / "market", today
-                    )
-                except Exception:
-                    logger.exception("%s 行情归档失败，次日重试", history.root.name)
+        if self._archive_day == today:
+            return
+        self._archive_day = today
+        for history in self.histories:
+            try:
+                directory = history.root / "market"
+                await asyncio.to_thread(archive_market_history, directory, today)
+            except Exception:
+                logger.exception("%s 行情归档失败，次日重试", history.root.name)
 
     async def run(self, stop: asyncio.Event):
         while not stop.is_set():
-            await self.refresh(dt.datetime.now(MARKET_TIMEZONE).date())
-            try:
+            await self.refresh(market_time().date())
+            with suppress(TimeoutError):
                 await asyncio.wait_for(stop.wait(), timeout=60)
-            except TimeoutError:
-                continue
-        await self.refresh(dt.datetime.now(MARKET_TIMEZONE).date())
+        await self.refresh(market_time().date())

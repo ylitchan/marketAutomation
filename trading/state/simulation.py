@@ -46,21 +46,28 @@ class SimulatedPosition(BaseModel):
             self.inventory.check_position(self.open_date, self.dca_count)
         return self
 
+    @property
+    def _opening_terms(self):
+        return self.open_date, self.is_n, self.volume_threshold
+
+    def _accepts_prior_rail(self, prior) -> bool:
+        # 普通 BZ 首次管理时可以补齐默认下轨。已选轨和 N 的固定止损不可改。
+        return self.stop_atr_sign == prior or (
+            not self.is_n and prior is None and self.stop_atr_sign == -1
+        )
+
+    def _accepts_prior_stop(self, prior: float) -> bool:
+        return self.stop_loss == prior if self.is_n else self.stop_loss >= prior
+
     def check_successor(self, later: SimulatedPosition):
         previous, current = self.inventory, later.inventory
         added = ASHARE_LOT_SIZE * (later.dca_count - self.dca_count)
         if (
             previous is None
             or current is None
-            or self.open_date != later.open_date
-            or self.is_n != later.is_n
-            or self.stop_atr_sign != later.stop_atr_sign
-            or self.volume_threshold != later.volume_threshold
-            or (
-                later.stop_loss != self.stop_loss
-                if self.is_n
-                else later.stop_loss < self.stop_loss
-            )
+            or self._opening_terms != later._opening_terms
+            or not later._accepts_prior_rail(self.stop_atr_sign)
+            or not later._accepts_prior_stop(self.stop_loss)
             or added < 0
             or (added == 0 and later.entry_price != self.entry_price)
             or current.shares > previous.shares + added
@@ -85,12 +92,8 @@ class SimulatedPosition(BaseModel):
             and self.inventory == held.inventory
             and self.volume_threshold
             == (positive_number(held.guard.volume) if held.guard else None)
-            and self.stop_atr_sign == held.stop_atr_sign
-            and (
-                self.stop_loss == held.stop_loss
-                if self.is_n
-                else self.stop_loss >= held.stop_loss
-            )
+            and self._accepts_prior_rail(held.stop_atr_sign)
+            and self._accepts_prior_stop(held.stop_loss)
         )
 
 
@@ -134,12 +137,10 @@ class SimulatedFill(SimulatedPosition):
         inventory = previous.inventory
         if (
             inventory is None
-            or self.open_date != previous.open_date
-            or day <= self.open_date
-            or previous.is_n != self.is_n
+            or self._opening_terms != previous._opening_terms
             or self.stop_atr_sign != previous.stop_atr_sign
+            or day <= self.open_date
             or self.stop_loss != previous.stop_loss
-            or self.volume_threshold != previous.volume_threshold
         ):
             raise ValueError("模拟成交与原库存、交易日或保护不符")
         if self.action == "ADD":
@@ -192,15 +193,12 @@ class SimulatedFill(SimulatedPosition):
         ):
             raise ValueError("模拟成交量价或平仓字段不一致")
         if closing:
+            change = fill.signal_price - fill.entry_price
+            status = "full" if fill.remaining_quantity == 0 else "partial"
             if (
-                fill.close_status
-                != ("full" if fill.remaining_quantity == 0 else "partial")
-                or not math.isfinite(
-                    (fill.signal_price - fill.entry_price) * fill.quantity
-                )
-                or not math.isfinite(
-                    (fill.signal_price - fill.entry_price) / fill.entry_price * 100
-                )
+                fill.close_status != status
+                or not math.isfinite(change * fill.quantity)
+                or not math.isfinite(change / fill.entry_price * 100)
                 or fill.close_entry_price != previous.entry_price
                 or fill.entry_price != previous.entry_price
                 or fill.strategy != previous.strategy
@@ -210,6 +208,13 @@ class SimulatedFill(SimulatedPosition):
             raise ValueError("模拟开仓和加仓必须按整手成交")
         fill.check_inventory()
         return fill
+
+
+def check_stock_fill(trade, seen):
+    fill = SimulatedFill.from_trade(trade)
+    if fill.execution_id in seen:
+        raise ValueError("模拟成交编号重复，保留原始文件")
+    return fill
 
 
 def check_stock_observation(held: AsharePosition, obs: Observation | None):
@@ -232,9 +237,7 @@ def check_stock_snapshot(positions, observations, rows):
     seen = set()
     latest = {}
     for row in rows:
-        fill = SimulatedFill.from_trade(row)
-        if fill.execution_id in seen:
-            raise ValueError("模拟成交编号重复，保留原始文件")
+        fill = check_stock_fill(row, seen)
         seen.add(fill.execution_id)
         previous = latest.get(fill.position_id)
         if previous is not None:

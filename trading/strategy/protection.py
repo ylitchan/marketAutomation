@@ -58,3 +58,21 @@ def first_profit_distance(entry_price, take_profit_gap, atr_value):
         MIN_ATR_TRIGGER,
     )
     return min(take_profit_gap / TARGET_PROFIT_DIVISOR, atr_trigger)
+
+
+def target_after_add(held, entry, atr, count):
+    distance = atr * DCA_TP_ATR_RATIO**count
+    if held.position_side == PositionSide.LONG:
+        return min(held.take_profit, entry + distance)
+    return max(held.take_profit, entry - distance)
+
+
+def decay_target(held, atr, rail, decay):
+    entry = held.entry_price
+    is_long = held.position_side == PositionSide.LONG
+    tighten, clamp = (min, max) if is_long else (max, min)
+    target = tighten(held.take_profit - decay, rail)
+    if count := held.dca_count:
+        distance = atr * DCA_TP_ATR_RATIO**count
+        target = tighten(target, entry + distance if is_long else entry - distance)
+    return held.model_copy(update={"take_profit": clamp(target, entry)})

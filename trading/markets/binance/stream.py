@@ -24,11 +24,9 @@ class BinanceKlineStream(DerivativesTradingUsdsFuturesWebSocketStreams):
 
     async def open(self):
         # 仅建立market路由；public/private不是日K所需连接。
+        config = self.configuration
         await asyncio.wait_for(
-            self.connect(
-                self.configuration.stream_url, self.configuration, url_paths=["market"]
-            ),
-            8,
+            self.connect(config.stream_url, config, url_paths=["market"]), 8
         )
         if len(self.connections) != 1:
             raise ConnectionError("SDK未建立market连接")
@@ -108,9 +106,7 @@ class BinanceKlineStream(DerivativesTradingUsdsFuturesWebSocketStreams):
         await super().close_connection()
         # init_connection通过create_task创建SDK收包/轮换任务，让它们注册后统一回收。
         await asyncio.sleep(0)
-        tasks = tuple(
-            task for task in self._background if task is not asyncio.current_task()
-        )
+        tasks = self._background - {asyncio.current_task()}
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)

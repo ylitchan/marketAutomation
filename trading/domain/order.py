@@ -29,6 +29,12 @@ class TradeIntent:
     observation: Observation | None = None
     signal_return: float = 0
 
+    @property
+    def order_side(self):
+        if self.kind == ActionKind.CLOSE:
+            return self.position.close_side
+        return self.position.open_side
+
 
 @dataclass(frozen=True)
 class AshareIntent(TradeIntent):

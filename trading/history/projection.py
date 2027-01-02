@@ -11,6 +11,10 @@ from trading.history.records import record_position
 from trading.version import STRATEGY_VERSION
 
 
+def _oi(value):
+    return vars(value) if isinstance(value, OIReading) else value
+
+
 def capture_signal(
     history,
     market,
@@ -45,33 +49,22 @@ def capture_signal(
         if market == "AUTOA":
             slow["previous_volume"] = bars.volumes[-2]
         else:
-            slow["recovered_oi_threshold"] = inputs.recovered_oi_threshold
-            for key, value in (
-                ("oi_5m", inputs.oi_5m),
-                ("oi_1h_peak", inputs.oi_1h_peak),
-                ("reversal_oi_5m", confirmation.oi if confirmation else None),
-                (
-                    "reversal_oi_1h_peak",
-                    confirmation.oi_1h_peak if confirmation else None,
-                ),
-            ):
-                slow[key] = vars(value) if isinstance(value, OIReading) else value
+            slow.update(
+                recovered_oi_threshold=inputs.recovered_oi_threshold,
+                oi_5m=_oi(inputs.oi_5m),
+                oi_1h_peak=_oi(inputs.oi_1h_peak),
+                reversal_oi_5m=_oi(confirmation.oi) if confirmation else None,
+                reversal_oi_1h_peak=_oi(confirmation.oi_1h_peak)
+                if confirmation
+                else None,
+            )
         if intent is not None:
             signal = OrderSignal(**tick, **slow, hl2=bars.midprice)
         if held is not None:
-            history.enqueue_check(
-                {
-                    **tick,
-                    "symbol": symbol,
-                    "position_id": held.position_id,
-                    "price": bars.price,
-                },
-                {
-                    **slow,
-                    **record_position(held),
-                    "intent": intent.kind.value if intent is not None else None,
-                },
-            )
+            tick.update(symbol=symbol, position_id=held.position_id, price=bars.price)
+            slow.update(record_position(held))
+            slow["intent"] = intent.kind.value if intent is not None else None
+            history.enqueue_check(tick, slow)
     except Exception:
         logger.exception(f"{symbol}记录决策输入失败")
     return signal
@@ -89,17 +82,12 @@ def trade_event(market, order, result, position, confirmed_time):
         close_status = (
             "unknown" if remaining is None else "full" if remaining == 0 else "partial"
         )
+    signal = dict.fromkeys(("signal_time", "strategy_version", "quote_ms", "hl2"))
+    signal["atr"] = intent.atr
+    if order.signal:
+        signal.update(order.signal.model_dump(mode="json", exclude_unset=True))
     return {
-        "signal_time": None,
-        "strategy_version": None,
-        "quote_ms": None,
-        "hl2": None,
-        "atr": intent.atr,
-        **(
-            order.signal.model_dump(mode="json", exclude_unset=True)
-            if order.signal
-            else {}
-        ),
+        **signal,
         "market": market,
         "symbol": intent.symbol,
         "name": position.name,

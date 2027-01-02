@@ -5,6 +5,7 @@ import re
 import threading
 import time
 from collections import Counter
+from contextlib import suppress
 from functools import wraps
 from logging.handlers import RotatingFileHandler
 from types import MappingProxyType
@@ -13,6 +14,15 @@ from urllib.parse import parse_qs, urlsplit
 from trading.clock import market_time
 from trading.config import BINANCE_REQUEST_LOG
 from trading.markets.scope import request_scope
+
+_RATE_HEADER = re.compile(
+    r"(?:x-mbx|x-sapi)-used-(?:weight|ip-weight)(?:-\d+[smhd])?"
+    r"|x-mbx-order-count-\d+[smhd]|retry-after"
+)
+
+
+def _total(events, prefix):
+    return sum(count for key, count in events.items() if key.startswith(prefix))
 
 
 class BinanceRequestDiagnostics:
@@ -38,21 +48,21 @@ class BinanceRequestDiagnostics:
     SCOPES = frozenset(("held", "observed", "unobserved", "pending", "other"))
 
     def __init__(self, *, logger=None):
-        self.logger = logger
-        if logger is None:
-            self.logger = logging.getLogger("BinanceRequests")
-            if not self.logger.handlers:
-                handler = RotatingFileHandler(
-                    BINANCE_REQUEST_LOG,
-                    maxBytes=5 * 1024 * 1024,
-                    backupCount=2,
-                    encoding="utf-8",
-                    delay=True,
-                )
-                handler.setFormatter(logging.Formatter("%(asctime)s %(message)s"))
-                self.logger.addHandler(handler)
-                self.logger.setLevel(logging.INFO)
-                self.logger.propagate = False
+        self.logger = (
+            logger if logger is not None else logging.getLogger("BinanceRequests")
+        )
+        if logger is None and not self.logger.handlers:
+            handler = RotatingFileHandler(
+                BINANCE_REQUEST_LOG,
+                maxBytes=5 * 1024 * 1024,
+                backupCount=2,
+                encoding="utf-8",
+                delay=True,
+            )
+            handler.setFormatter(logging.Formatter("%(asctime)s %(message)s"))
+            self.logger.addHandler(handler)
+            self.logger.setLevel(logging.INFO)
+            self.logger.propagate = False
         self._lock = threading.Lock()
         self._buckets = {}
         self._headers = {}
@@ -72,17 +82,19 @@ class BinanceRequestDiagnostics:
                 del self._headers[key]
 
     def note(self, kind, endpoint, period="", detail=""):
-        try:
+        # 诊断故障不能改变业务结果。
+        with suppress(Exception):
             scope = request_scope.get()
             if scope not in self.SCOPES:
                 scope = "other"
             key = ":".join((kind, endpoint, period, scope, detail))
             with self._lock:
                 now = time.monotonic()
-                self._prune(now)
-                self._buckets.setdefault(int(now), Counter())[key] += 1
-        except Exception:
-            pass  # 诊断故障不能改变业务结果。
+                second = int(now)
+                if second not in self._buckets:
+                    self._prune(now)
+                    self._buckets[second] = Counter()
+                self._buckets[second][key] += 1
 
     def snapshot(self):
         with self._lock:
@@ -97,12 +109,10 @@ class BinanceRequestDiagnostics:
                 "pid": os.getpid(),
                 "time": market_time().isoformat(),
                 "observed_seconds": round(max(0, now - self._started_at), 1),
-                "http_1m": sum(v for k, v in minute.items() if k.startswith("http:")),
-                "http_5m": sum(v for k, v in five.items() if k.startswith("http:")),
-                "sdk_calls_5m": sum(v for k, v in five.items() if k.startswith("sdk:")),
-                "extra_sends_5m": sum(
-                    v for k, v in five.items() if k.startswith("extra_send:")
-                ),
+                "http_1m": _total(minute, "http:"),
+                "http_5m": _total(five, "http:"),
+                "sdk_calls_5m": _total(five, "sdk:"),
+                "extra_sends_5m": _total(five, "extra_send:"),
                 "events_1m": dict(minute),
                 "events_5m": dict(five),
                 "server_headers": {
@@ -131,12 +141,10 @@ class BinanceRequestDiagnostics:
                 payload["trigger"] = limit
             self.logger.info(json.dumps(payload, ensure_ascii=False, sort_keys=True))
         except Exception:
-            try:
+            with suppress(Exception):
                 logging.getLogger("AutoTrade").warning(
                     "币安诊断汇总记录失败，交易流程继续"
                 )
-            except Exception:
-                pass
 
     def invoke(self, method, *args, **kwargs):
         previous = getattr(self._local, "attempts", None)
@@ -157,12 +165,10 @@ class BinanceRequestDiagnostics:
         @wraps(original)
         def send(request, **kwargs):
             endpoint, period, symbol = "other", "", ""
-            method = (
-                request.method
-                if request.method in ("GET", "POST", "PUT", "DELETE", "HEAD")
-                else "OTHER"
-            )
-            try:
+            method = request.method
+            if method not in ("GET", "POST", "PUT", "DELETE", "HEAD"):
+                method = "OTHER"
+            with suppress(Exception):
                 url = urlsplit(request.url)
                 endpoint = self.ENDPOINTS.get(url.path, "other")
                 parameters = parse_qs(url.query)
@@ -176,45 +182,37 @@ class BinanceRequestDiagnostics:
                     if attempt:
                         self.note("extra_send", endpoint, period, service)
                 self.note("http", endpoint, period, service + "/" + method)
-            except Exception:
-                pass
             try:
                 response = original(request, **kwargs)
             except Exception:
                 self.note("network_error", endpoint, period, service)
                 self.report()
                 raise
-            try:
+            with suppress(Exception):
                 status = int(response.status_code)
-                self.note(
-                    "status",
-                    endpoint,
-                    period,
-                    str(status) if 100 <= status <= 599 else "other",
-                )
+                label = str(status) if 100 <= status <= 599 else "other"
+                self.note("status", endpoint, period, label)
                 selected = {}
                 for key, value in response.headers.items():
                     key = key.lower()
-                    if re.fullmatch(
-                        r"(?:x-mbx|x-sapi)-used-(?:weight|ip-weight)(?:-\d+[smhd])?|x-mbx-order-count-\d+[smhd]|retry-after",
-                        key,
+                    if _RATE_HEADER.fullmatch(key) and re.fullmatch(
+                        r"\d{1,16}", str(value)
                     ):
-                        if re.fullmatch(r"\d{1,16}", str(value)):
-                            selected[key] = int(value)
+                        selected[key] = int(value)
                 with self._lock:
                     for key, value in selected.items():
-                        self._headers[service + "/" + key] = (time.monotonic(), value)
-                trigger = {
-                    "service": service,
-                    "endpoint": endpoint,
-                    "period": period,
-                    "symbol": symbol,
-                    "http_status": status,
-                    "headers": selected,
-                }
-                self.report(limit=trigger if status in (429, 418) else None)
-            except Exception:
-                pass
+                        self._headers[f"{service}/{key}"] = (time.monotonic(), value)
+                trigger = None
+                if status in (429, 418):
+                    trigger = {
+                        "service": service,
+                        "endpoint": endpoint,
+                        "period": period,
+                        "symbol": symbol,
+                        "http_status": status,
+                        "headers": selected,
+                    }
+                self.report(limit=trigger)
             return response
 
         session.send = send

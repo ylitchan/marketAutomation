@@ -32,40 +32,33 @@ class MarketScanner:
             return
         window = int(now.timestamp() // (self.BATCH_WINDOW_MINUTES * 60))
         slot = now.minute % self.BATCH_SLOT_COUNT
-        if not context.exit_only and self.window_id != window:
-            self.window_id = window
-            self.snapshot = tuple(
-                sorted(self.strategy.scan_candidates(self.state.snapshot()))
-            )
-        candidates = (
-            () if context.exit_only else self.snapshot[slot :: self.BATCH_SLOT_COUNT]
-        )
+        state = self.state.snapshot()
+        candidates = ()
+        if not context.exit_only:
+            if self.window_id != window:
+                self.window_id = window
+                self.snapshot = tuple(sorted(self.strategy.scan_candidates(state)))
+            candidates = self.snapshot[slot :: self.BATCH_SLOT_COUNT]
+        data = self.strategy.data
         pending = self.state.pending_symbols()
         symbols = dict.fromkeys(
-            (
-                *candidates,
-                *self.state.snapshot().positions,
-                *self.strategy.recovery_candidates(),
-            )
+            (*candidates, *state.positions, *self.strategy.recovery_candidates())
         )
         for symbol in pending:
             symbols.pop(symbol, None)
             # 上轮未完成的行情也不能重新进入本轮补查任务。
-            self.strategy.data.complete_slot_symbol(symbol)
+            data.complete_slot_symbol(symbol)
         try:
             async with asyncio.TaskGroup() as group:
                 tasks = [
                     group.create_task(process(symbol, context)) for symbol in pending
                 ]
-                active = await self.strategy.data.begin_slot(tuple(symbols), deadline)
-                tasks.extend(
-                    group.create_task(
-                        self._process_slot_symbol(symbol, context, process)
-                    )
-                    for symbol in active
-                )
+                active = await data.begin_slot(tuple(symbols), deadline)
+                for symbol in active:
+                    work = self._process_slot_symbol(symbol, context, process)
+                    tasks.append(group.create_task(work))
         finally:
-            await self.strategy.data.end_slot()
+            await data.end_slot()
         outcomes = Counter(
             t.result() if not t.cancelled() else ScanOutcome.FAILED for t in tasks
         )

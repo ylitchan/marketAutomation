@@ -17,22 +17,9 @@ class MarketBars:
     quote_ms: int | None = None
 
     def __post_init__(self):
-        if (
-            len(
-                {
-                    len(x)
-                    for x in (
-                        self.times,
-                        self.opens,
-                        self.highs,
-                        self.lows,
-                        self.closes,
-                        self.volumes,
-                    )
-                }
-            )
-            != 1
-        ):
+        width = len(self.closes)
+        columns = self.times, self.opens, self.highs, self.lows, self.volumes
+        if any(len(column) != width for column in columns):
             raise ValueError("K线列长度不一致")
 
     def __len__(self):

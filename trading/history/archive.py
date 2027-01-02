@@ -70,7 +70,13 @@ def _existing(target: Path, days: dict[str, Path]) -> set[str]:
     return names
 
 
-def _publish(target: Path, days: dict[str, Path], existing: set[str]) -> None:
+def _publish(target: Path, days: dict[str, Path], has_archive: bool) -> None:
+    if not has_archive and target.exists(follow_symlinks=False):
+        raise FileExistsError(target)
+    existing = _existing(target, days) if has_archive else set()
+    additions = days.keys() - existing
+    if not additions:
+        return
     with NamedTemporaryFile(
         dir=target.parent,
         prefix=f".{target.name}.",
@@ -83,7 +89,7 @@ def _publish(target: Path, days: dict[str, Path], existing: set[str]) -> None:
         with ZipFile(
             temp, "a" if existing else "w", ZIP_DEFLATED, strict_timestamps=False
         ) as archive:
-            for name in sorted(days.keys() - existing):
+            for name in sorted(additions):
                 archive.write(days[name], name)
         temp.flush()
         os.fsync(temp.fileno())
@@ -100,24 +106,6 @@ def _publish(target: Path, days: dict[str, Path], existing: set[str]) -> None:
             for path in days.values():
                 _verify_day(staged, path)
         os.replace(temp.name, target)
-
-
-def _archive_month(target: Path, candidates: list[Path], has_archive: bool) -> None:
-    days = {p.name: p for p in candidates if _is_single_link_file(p)}
-    if not days:
-        return
-    if has_archive:
-        existing = _existing(target, days)
-    elif target.exists(follow_symlinks=False):
-        raise FileExistsError(target)
-    else:
-        existing = set()
-    if days.keys() - existing:
-        _publish(target, days, existing)
-    with ZipFile(target) as published:
-        for path in days.values():
-            _verify_day(published, path)
-            path.unlink()
 
 
 def archive_market_history(directory: Path, today: date) -> None:
@@ -142,7 +130,14 @@ def archive_market_history(directory: Path, today: date) -> None:
     for month, candidates in sorted(months.items()):
         target = directory / f"{month}.zip"
         try:
-            _archive_month(target, candidates, target.name in archives)
+            days = {p.name: p for p in candidates if _is_single_link_file(p)}
+            if not days:
+                continue
+            _publish(target, days, target.name in archives)
+            with ZipFile(target) as published:
+                for path in days.values():
+                    _verify_day(published, path)
+                    path.unlink()
         except Exception as exc:
             if isinstance(exc, MemoryError):
                 raise

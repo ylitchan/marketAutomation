@@ -1,12 +1,11 @@
 import asyncio
 import logging
-import math
 import os
 import re
 from collections.abc import Callable
+from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
-from decimal import Decimal, InvalidOperation
 from types import MappingProxyType
 from urllib.parse import quote_plus, urlsplit
 
@@ -30,7 +29,7 @@ from trading.domain.market import AccountPositions
 from trading.domain.numbers import positive_number
 from trading.markets.binance.clock import BinanceClock
 from trading.markets.binance.diagnostics import BinanceRequestDiagnostics
-from trading.markets.binance.records import error_code
+from trading.markets.binance.records import error_code, exchange_decimal
 
 _logger = logging.getLogger("AutoTrade.BinanceGateway")
 
@@ -40,7 +39,17 @@ class ClockRejection(Exception):
 
 
 class DispatchExpired(Exception):
-    """派发前已失效，确定没有发送。"""
+    """首发或拒单后的重试在派发前中止。"""
+
+
+@contextmanager
+def _before_dispatch(submitting: bool):
+    try:
+        yield
+    except (Exception, asyncio.CancelledError) as error:
+        if submitting:
+            raise DispatchExpired from error
+        raise
 
 
 @dataclass(frozen=True, slots=True)
@@ -53,6 +62,7 @@ class OrderDispatch:
 class _SigningAttempt:
     generation: int
     authorize: Callable[[], tuple[int, int]] | None = None
+    raw: dict | list | None = None
 
 
 class _SignedTime:
@@ -62,30 +72,29 @@ class _SignedTime:
         self.attempt = ContextVar("binance_signing_attempt", default=None)
 
     def __call__(self, request):
-        # binance-common 4.4 在编码前覆盖时间戳。保留请求其余部分的编码和顺序。
-        url = urlsplit(request.url)
-        match = re.fullmatch(
-            r"((?:[^&]+&)*)timestamp=[0-9]+&signature=[^&]+", url.query
-        )
-        if (
-            not match
-            or request.body
-            or re.search(r"(?:^|&)(?:timestamp|signature)=", match[1])
-        ):
-            raise ValueError("币安签名参数格式异常")
         attempt = self.attempt.get()
-        if attempt is not None and attempt.authorize is not None:
-            stamp, generation = attempt.authorize()
-        else:
-            stamp, generation = self.clock.read()
-        if attempt is not None:
-            attempt.generation = generation
-        query = f"{match[1]}timestamp={stamp}"
-        signature = get_signature(self.api.configuration, query, self.api._signer)
-        request.url = url._replace(
-            query=f"{query}&signature={quote_plus(signature)}"
-        ).geturl()
-        return request
+        authorize = attempt.authorize if attempt else None
+        with _before_dispatch(authorize is not None):
+            # binance-common 4.4 在编码前覆盖时间戳。保留请求其余部分的编码和顺序。
+            url = urlsplit(request.url)
+            match = re.fullmatch(
+                r"((?:[^&]+&)*)timestamp=[0-9]+&signature=[^&]+", url.query
+            )
+            if (
+                not match
+                or request.body
+                or re.search(r"(?:^|&)(?:timestamp|signature)=", match[1])
+            ):
+                raise ValueError("币安签名参数格式异常")
+            stamp, generation = (authorize or self.clock.read)()
+            if attempt is not None:
+                attempt.generation = generation
+            query = f"{match[1]}timestamp={stamp}"
+            signature = get_signature(self.api.configuration, query, self.api._signer)
+            request.url = url._replace(
+                query=f"{query}&signature={quote_plus(signature)}"
+            ).geturl()
+            return request
 
 
 class BinanceGateway:
@@ -118,20 +127,20 @@ class BinanceGateway:
         session = papi_client.rest_api._session
         self._signing = _SignedTime(papi_client.rest_api, self.clock)
         session.auth = self._signing
-        session.hooks["response"].append(self._validate_response)
         self._semaphore = asyncio.Semaphore(8)
         self.diagnostics = BinanceRequestDiagnostics()
         for client, service in ((market_client, "fapi"), (papi_client, "papi")):
-            self.diagnostics.attach(client.rest_api._session, service)
+            session = client.rest_api._session
+            session.hooks.setdefault("response", []).append(self._validate_response)
+            self.diagnostics.attach(session, service)
 
-    @staticmethod
-    def _validate_response(response, **kwargs):
+    def _validate_response(self, response, **kwargs):
         if 300 <= response.status_code < 400:
-            raise ValueError("禁止重定向币安签名请求")
-        if response.request.method != "GET" or response.status_code >= 400:
+            raise ValueError("禁止重定向币安请求")
+        if response.status_code >= 400:
             return
-        # SDK 的数组模型会把 {} 解成 []，必须在转换前区分异常响应和空列表。
-        if urlsplit(response.url).path in (
+        path = urlsplit(response.url).path
+        if path in (
             "/papi/v1/um/openOrders",
             "/papi/v1/um/algo/openAlgoOrders",
             "/papi/v1/um/positionRisk",
@@ -140,6 +149,16 @@ class BinanceGateway:
             or not response.content.lstrip().startswith(b"[")
         ):
             raise ValueError("币安挂单或持仓查询未返回有效数组")
+        # SDK 会丢弃数组扩展字段和显式 null，不能把损坏的交易条件视为未提供。
+        attempt = self._signing.attempt.get()
+        if attempt and path in (
+            "/papi/v1/um/positionRisk",
+            "/papi/v1/account",
+            "/papi/v1/um/leverage",
+            "/papi/v1/um/order",
+            "/fapi/v1/exchangeInfo",
+        ):
+            attempt.raw = response.json()
 
     @staticmethod
     def unwrap(data):
@@ -156,16 +175,29 @@ class BinanceGateway:
         return data
 
     async def call(self, method, *args, **kwargs):
-        async with self._semaphore:
-            try:
+        attempt = self._signing.attempt.get() or _SigningAttempt(self.clock.generation)
+        started = False
+
+        def invoke():
+            nonlocal started
+            started = True
+            with self._signing.attempt.set(attempt):
+                return self.diagnostics.invoke(method, *args, **kwargs)
+
+        try:
+            async with self._semaphore:
                 result = await asyncio.wait_for(
-                    asyncio.to_thread(self.diagnostics.invoke, method, *args, **kwargs),
-                    self.API_TIMEOUT_SECONDS,
+                    asyncio.to_thread(invoke), self.API_TIMEOUT_SECONDS
                 )
-            except NetworkError:
-                # SDK 会把完整请求地址带入网络异常，不能向日志传播。
-                raise NetworkError("币安网络请求失败") from None
-            return self.unwrap(result)
+        except NetworkError:
+            # SDK 会把完整请求地址带入网络异常，不能向日志传播。
+            raise NetworkError("币安网络请求失败") from None
+        except (Exception, asyncio.CancelledError) as error:
+            # 线程尚未启动时可撤销。进入 SDK 后，未见签名不等于请求未发送。
+            if not started and attempt.authorize:
+                raise DispatchExpired from error
+            raise
+        return attempt.raw if attempt.raw is not None else self.unwrap(result)
 
     def _time_request(self):
         # 与行情复用连接，不继承普通 GET 的多次退避和重试。
@@ -185,78 +217,59 @@ class BinanceGateway:
     async def _checked_submit(self, method, attempt, dispatch, **kwargs):
         loop = asyncio.get_running_loop()
         sending = asyncio.current_task()
-        dispatched = False
         expired = False
 
         async def allowed():
-            nonlocal dispatched
             if expired or sending.cancelling() or not dispatch.allowed_to_send():
                 raise DispatchExpired
-            # 授权和撤销都由事件循环决定。授权后即便没有响应，也不能推断未成交。
-            dispatched = True
             return self.clock.read()
 
         def authorize():
-            try:
-                return asyncio.run_coroutine_threadsafe(allowed(), loop).result(
-                    timeout=1
-                )
-            except Exception as error:
-                raise DispatchExpired from error
+            return asyncio.run_coroutine_threadsafe(allowed(), loop).result(timeout=1)
 
         attempt.authorize = authorize
         try:
             return await self.call(method, **kwargs)
-        except (TimeoutError, asyncio.CancelledError) as error:
-            if not dispatched:
-                raise DispatchExpired from error
-            raise
         finally:
             expired = True
 
     async def _signed(
         self, method, *, submit=False, dispatch: OrderDispatch | None = None, **kwargs
     ):
-        await self.clock.sync()
-        attempt = _SigningAttempt(self.clock.generation)
-        try:
-            with self._signing.attempt.set(attempt):
-                if dispatch is not None:
-                    return await self._checked_submit(
-                        method,
-                        attempt,
-                        dispatch,
-                        recv_window=self.RECV_WINDOW_MS,
-                        **kwargs,
-                    )
-                return await self.call(
-                    method, recv_window=self.RECV_WINDOW_MS, **kwargs
-                )
-        except BadRequestError as error:
-            if error_code(error) != -1021:
-                raise
-            _logger.warning(
-                "币安签名时间被拒 stage=%s code=-1021",
-                getattr(method, "__name__", "papi"),
-            )
-            if dispatch is not None and dispatch.retry:
-                raise
-            if not await self.clock.sync(rejected=attempt.generation):
-                raise
-            if submit:
-                raise ClockRejection from None
+        with _before_dispatch(submit):
+            await self.clock.sync()
+        kwargs["recv_window"] = self.RECV_WINDOW_MS
+        rejected = None
+        for retry in (False, True):
+            attempt = _SigningAttempt(self.clock.generation)
             try:
-                return await self.call(
-                    method, recv_window=self.RECV_WINDOW_MS, **kwargs
-                )
-            except BadRequestError as retry_error:
+                with self._signing.attempt.set(attempt):
+                    if dispatch is not None:
+                        return await self._checked_submit(
+                            method, attempt, dispatch, **kwargs
+                        )
+                    return await self.call(method, **kwargs)
+            except BadRequestError as error:
+                code = error_code(error)
                 if (
-                    method == self.papi_client.rest_api.query_um_order
-                    and error_code(retry_error) == -2013
+                    retry
+                    and code == -2013
+                    and method == self.papi_client.rest_api.query_um_order
                 ):
-                    # 时间错误已打断连续查无证据，本次不能据此解除原单。
-                    raise error from None
-                raise
+                    raise rejected from None
+                if retry or code != -1021 or (dispatch is not None and dispatch.retry):
+                    raise
+                _logger.warning(
+                    "币安签名时间被拒 stage=%s code=-1021",
+                    getattr(method, "__name__", "papi"),
+                )
+                with _before_dispatch(submit):
+                    refreshed = await self.clock.sync(rejected=attempt.generation)
+                if not refreshed:
+                    raise
+                if submit:
+                    raise ClockRejection from None
+                rejected = error
 
     async def change_leverage(self, symbol, leverage):
         return await self._signed(
@@ -267,11 +280,24 @@ class BinanceGateway:
 
     async def account(self):
         info = await self._signed(self.papi_client.rest_api.account_information)
+        margin = (
+            self._amount(info["accountMaintMargin"])
+            if "accountMaintMargin" in info
+            else None
+        )
         return {
-            "available": float(info.get("totalAvailableBalance", 0) or 0),
-            "equity": float(info.get("accountEquity", 0) or 0),
-            "maintenance": float(info.get("accountMaintMargin", 0) or 0),
+            "available": self._amount(info["totalAvailableBalance"]),
+            "equity": self._amount(info["accountEquity"]),
+            "maintenance": margin,
+            "status": info.get("accountStatus", "NORMAL"),
         }
+
+    @staticmethod
+    def _amount(raw):
+        value = exchange_decimal(raw)
+        if value is None:
+            raise ValueError("账户金额无效")
+        return value
 
     async def position_snapshot(self, symbol=None) -> AccountPositions:
         args = {"symbol": symbol} if symbol else {}
@@ -297,18 +323,10 @@ class BinanceGateway:
                 unverified.add(code)
                 continue
             seen.add((code, side))
-            try:
-                size = Decimal(str(raw))
-            except InvalidOperation:
-                unverified.add(code)
+            size = exchange_decimal(raw)
+            if size == 0:
                 continue
-            if size.is_zero():
-                continue
-            if (
-                side == "BOTH"
-                or not size.is_finite()
-                or not 0 < abs(float(size)) < math.inf
-            ):
+            if size is None or side == "BOTH":
                 unverified.add(code)
                 continue
             active.append(row)
@@ -378,15 +396,16 @@ class BinanceGateway:
         *,
         dispatch: OrderDispatch | None = None,
     ):
-        method = self.papi_client.rest_api.new_um_order
-        params = {
-            "symbol": symbol,
-            "side": NewUmOrderSideEnum(side),
-            "type": NewUmOrderTypeEnum("MARKET"),
-            "quantity": amount,
-            "position_side": NewUmOrderPositionSideEnum(position_side),
-            "new_client_order_id": client_order_id,
-        }
+        with _before_dispatch(submitting=True):
+            method = self.papi_client.rest_api.new_um_order
+            params = {
+                "symbol": symbol,
+                "side": NewUmOrderSideEnum(side),
+                "type": NewUmOrderTypeEnum("MARKET"),
+                "quantity": amount,
+                "position_side": NewUmOrderPositionSideEnum(position_side),
+                "new_client_order_id": client_order_id,
+            }
         return await self._signed(method, submit=True, dispatch=dispatch, **params)
 
     async def query_order(self, symbol, client_order_id):

@@ -1,17 +1,28 @@
 import asyncio
-import datetime
-import math
 import random
 import time
+from collections import defaultdict
 from dataclasses import dataclass, field
-from decimal import Decimal
+from datetime import datetime
+from functools import partial
+from typing import Literal
 
 from trading.clock import market_time
 from trading.domain.market import AccountPositions, MarketBars, OIReading
 from trading.domain.numbers import positive_number
 from trading.markets.base import InsufficientKlineHistory, MarketData
-from trading.markets.binance.records import bar_timestamp_ms, binance_bars, oi_reading
+from trading.markets.binance.records import (
+    MarketLimits,
+    bar_timestamp_ms,
+    binance_bars,
+    daily_bar,
+    oi_reading,
+)
 from trading.markets.binance.stream import BinanceKlineStream
+
+
+def _period_start(stamp: int, interval: int) -> int:
+    return stamp // interval * interval
 
 
 @dataclass
@@ -27,7 +38,7 @@ class BinanceCache:
     bootstrap_attempted: bool = False
     retry_positions: bool = False
     positions: AccountPositions | None = None
-    positions_at: datetime.datetime | None = None
+    positions_at: datetime | None = None
     kline_history: dict = field(default_factory=dict)
 
 
@@ -35,6 +46,7 @@ class BinanceMarketData(MarketData):
     KLINE_LIMIT = 30
     LONG_SHORT_RATIO_LIMIT = 30
     OI_QUERY_LIMIT = 30
+    HOUR_MS = 3_600_000
     FIVE_MIN_PERIOD_MS = 300_000
     BASIS_RATE_CACHE_TTL = 300
     KLINE_INTERVAL_MS = 86_400_000
@@ -127,15 +139,15 @@ class BinanceMarketData(MarketData):
             event.clear()
         if self._stream is not None:
             self._stream.disconnected.set()
-        self.logger.warning(f"币安K线WS连接异常:{type(error).__name__}，准备重连")
-        if not self._closing and not self._disconnect_notified:
-            self._disconnect_notified = True
-            if self._disconnect_notifier is not None:
-                task = asyncio.create_task(
-                    self._notify_disconnect(type(error).__name__)
-                )
-                self._notice_tasks.add(task)
-                task.add_done_callback(self._notice_tasks.discard)
+        reason = type(error).__name__
+        self.logger.warning(f"币安K线WS连接异常:{reason}，准备重连")
+        if self._closing or self._disconnect_notified:
+            return
+        self._disconnect_notified = True
+        if self._disconnect_notifier is not None:
+            task = asyncio.create_task(self._notify_disconnect(reason))
+            self._notice_tasks.add(task)
+            task.add_done_callback(self._notice_tasks.discard)
 
     async def _notify_disconnect(self, reason):
         try:
@@ -156,10 +168,10 @@ class BinanceMarketData(MarketData):
                         if self._stream is not None:
                             await self._stream.finish()
                         self._connection_generation += 1
-                        generation = self._connection_generation
                         self._stream = BinanceKlineStream(
-                            lambda data, generation=generation: self._handle_ws_message(
-                                data, generation
+                            partial(
+                                self._handle_ws_message,
+                                generation=self._connection_generation,
                             )
                         )
                         await self._stream.open()
@@ -169,8 +181,6 @@ class BinanceMarketData(MarketData):
                 # SDK处理Ping/Pong；仅在接收结束、异常或轮换时恢复连接。
                 await self._stream.disconnected.wait()
                 raise ConnectionError("WS连接关闭或轮换")
-            except asyncio.CancelledError:
-                raise
             except Exception as error:
                 self._connection_failed(error)
                 await asyncio.sleep(
@@ -198,18 +208,6 @@ class BinanceMarketData(MarketData):
         self._slot_events.clear()
         self._subscribed_symbols.clear()
 
-    @classmethod
-    def _valid_ohlcv(cls, row):
-        try:
-            o, high, low, c, v = map(float, row[1:6])
-            return (
-                all(math.isfinite(x) for x in (o, high, low, c, v))
-                and 0 < low <= min(o, c) <= max(o, c) <= high
-                and v >= 0
-            )
-        except TypeError, ValueError, OverflowError:
-            return False
-
     def _handle_ws_message(self, payload, generation):
         if generation != self._active_generation or self._closing:
             return
@@ -217,62 +215,57 @@ class BinanceMarketData(MarketData):
         if not isinstance(payload, dict) or payload.get("e") != "kline":
             return
         k = payload.get("k")
-        if not isinstance(k, dict):
-            return
-        symbol = k.get("s")
+        symbol = payload.get("s")
         if (
-            symbol not in self._subscribed_symbols
+            not isinstance(k, dict)
+            or not isinstance(symbol, str)
+            or k.get("s") != symbol
+            or symbol not in self._subscribed_symbols
             or symbol not in self._slot_symbols
-            or payload.get("s") != symbol
             or k.get("i") != "1d"
+            or k.get("x") is not False
         ):
             return
         try:
-            now_ms = self.gateway.clock.now_ms()
-            d = now_ms // self.KLINE_INTERVAL_MS * self.KLINE_INTERVAL_MS
+            clock = self.gateway.clock
+            start = _period_start(clock.now_ms(), self.KLINE_INTERVAL_MS)
             event_ms = payload["E"]
+            previous = self._latest_klines.get(symbol)
             if (
                 type(event_ms) is not int
-                or type(k["t"]) is not int
-                or k["t"] != d
-                or k.get("T") != d + self.KLINE_INTERVAL_MS - 1
-                or k.get("x") is not False
+                or k.get("T") != start + self.KLINE_INTERVAL_MS - 1
+                or event_ms <= clock.at_ms(self._subscribed_at_ns)
+                or (previous is not None and event_ms <= previous[0])
             ):
                 return
-            if event_ms <= self.gateway.clock.at_ms(self._subscribed_at_ns):
-                return
-            row = (d, k["o"], k["h"], k["l"], k["c"], k["v"])
-            if not self._valid_ohlcv(row):
-                return
-            previous = self._latest_klines.get(symbol)
-            if previous is not None and event_ms <= previous[0]:
-                return
-            self._latest_klines[symbol] = (event_ms, row)
-            self._reconnect_delay = 1.0
-            event = self._slot_events.get(symbol)
-            if event is not None:
-                event.set()
-            if previous is None:
-                self.logger.debug(f"WS首条行情收到 symbol={symbol} open_time={d}")
-            if self._disconnect_notified:
-                self._disconnect_notified = False
-                self.logger.info("币安K线WS行情已恢复")
+            row = daily_bar((k["t"], k["o"], k["h"], k["l"], k["c"], k["v"]), start)
         except KeyError, TypeError, ValueError, OverflowError:
             return
+        self._latest_klines[symbol] = (event_ms, row)
+        self._reconnect_delay = 1.0
+        if (event := self._slot_events.get(symbol)) is not None:
+            event.set()
+        if previous is None:
+            self.logger.debug(f"WS首条行情收到 symbol={symbol} open_time={start}")
+        if self._disconnect_notified:
+            self._disconnect_notified = False
+            self.logger.info("币安K线WS行情已恢复")
+
+    def _predates_subscription(self, stamp):
+        # 校时后需用新样本重新换算原来的订阅确认时刻。
+        at = self._subscribed_at_ns
+        return at is not None and stamp <= self.gateway.clock.at_ms(at)
 
     def _latest_bar(self, symbol):
         value = self._latest_klines.get(symbol)
-        now_ms = self.gateway.clock.now_ms()
+        now = self.gateway.clock.now_ms()
         if (
             value is None
             or self._active_generation is None
-            or (
-                self._subscribed_at_ns is not None
-                and value[0] <= self.gateway.clock.at_ms(self._subscribed_at_ns)
-            )
+            or self._predates_subscription(value[0])
             or self._slot_deadline is None
             or time.monotonic() >= self._slot_deadline
-            or value[1][0] != now_ms // self.KLINE_INTERVAL_MS * self.KLINE_INTERVAL_MS
+            or value[1][0] != _period_start(now, self.KLINE_INTERVAL_MS)
         ):
             return None
         return value
@@ -281,41 +274,38 @@ class BinanceMarketData(MarketData):
         if signal is None or signal.quote_ms is None:
             return None
         current = self._latest_bar(symbol)
+        if current is None:
+            return None
+        event_ms, bar = current
         now = self.gateway.clock.now_ms()
+        start = _period_start(now, self.FIVE_MIN_PERIOD_MS)
         if (
-            current is None
-            or not signal.quote_ms <= current[0] <= now + 500
+            not start <= signal.quote_ms <= event_ms < start + self.FIVE_MIN_PERIOD_MS
+            or event_ms > now + 500
             or now - signal.quote_ms >= 55_000
-            or not (
-                signal.quote_ms // self.FIVE_MIN_PERIOD_MS
-                == current[0] // self.FIVE_MIN_PERIOD_MS
-                == now // self.FIVE_MIN_PERIOD_MS
-            )
-            or (
-                self._subscribed_at_ns is not None
-                and signal.quote_ms <= self.gateway.clock.at_ms(self._subscribed_at_ns)
-            )
+            or self._predates_subscription(signal.quote_ms)
         ):
             return None
-        return tuple(map(float, current[1][2:6]))
+        return tuple(map(float, bar[2:6]))
 
     def cached_current_oi(self, symbol) -> float | None:
         cached = self.cache.oi_5m.get(symbol)
-        if not cached or not self._is_current_5m_bar(cached[-1]):
+        if not cached or not self._current_5m(bar_timestamp_ms(cached[-1])):
             return None
         return positive_number(cached[-1].get("sumOpenInterest"))
 
     def retry_oi_matches(self, symbol, signal):
-        reading = signal.reversal_oi_5m if signal.reversal is True else signal.oi_5m
+        reversal = signal.reversal is True
+        reading = signal.reversal_oi_5m if reversal else signal.oi_5m
         if not isinstance(reading, OIReading):
             return True
         now = self.gateway.clock.now_ms()
-        if reading.time_ms != now // self.FIVE_MIN_PERIOD_MS * self.FIVE_MIN_PERIOD_MS:
+        if reading.time_ms != _period_start(now, self.FIVE_MIN_PERIOD_MS):
             return False
-        peak = (
-            signal.reversal_oi_1h_peak if signal.reversal is True else signal.oi_1h_peak
-        )
-        if isinstance(peak, OIReading) and peak.time_ms != now // 3_600_000 * 3_600_000:
+        peak = signal.reversal_oi_1h_peak if reversal else signal.oi_1h_peak
+        if isinstance(peak, OIReading) and peak.time_ms != _period_start(
+            now, self.HOUR_MS
+        ):
             return False
         cached = self.cache.oi_5m.get(symbol)
         return not cached or (
@@ -343,13 +333,16 @@ class BinanceMarketData(MarketData):
     def precision(self, symbol):
         return self.cache.symbols_info.get(symbol, {}).get("quantityPrecision")
 
+    def market_limits(self, symbol):
+        return self.cache.symbols_info.get(symbol, {}).get("limits")
+
     async def positions_for_recovery(self, symbol):
         """单标的补查需要当前全部方向，不能复用本轮较早的账户快照。"""
         return await self.gateway.positions(symbol)
 
     async def account_equity(self):
         account = await self.gateway.account()
-        return account["equity"]
+        return float(account["equity"])
 
     def note_bd_filter(self, passed: bool):
         self.gateway.diagnostics.note(
@@ -386,20 +379,20 @@ class BinanceMarketData(MarketData):
     async def bootstrap(self, now, *, verify_positions=False):
         self._cycle_at = now
         await self.gateway.clock.sync()
-        if self.cache.bootstrap_attempted or self.cache.universe:
-            self.cache.bootstrap_attempted = True
-            if self.cache.retry_positions or verify_positions:
-                try:
-                    await self.account_positions(now)
-                except Exception:
-                    self.logger.exception("重试账户核对失败，保留本地状态")
-            return False
+        first = not self.cache.bootstrap_attempted and not self.cache.universe
         self.cache.bootstrap_attempted = True
         try:
-            return await self.refresh(now)
+            if first:
+                return await self.refresh(now)
+            if self.cache.retry_positions or verify_positions:
+                await self.account_positions(now)
         except Exception:
-            self.logger.exception("首次交易对获取失败，等待每日刷新")
-            return False
+            self.logger.exception(
+                "首次交易对获取失败，等待每日刷新"
+                if first
+                else "重试账户核对失败，保留本地状态"
+            )
+        return False
 
     async def refresh(self, now):
         response, positions = await asyncio.gather(
@@ -416,31 +409,31 @@ class BinanceMarketData(MarketData):
                 f"交易对元数据刷新失败:{type(response).__name__}，保留旧池"
             )
             return False
-        metadata = {}
-        try:
-            if not isinstance(response, dict) or not isinstance(
-                response.get("symbols"), list
-            ):
-                raise ValueError("交易对元数据结构无效")
-            for row in response["symbols"]:
-                if row["quoteAsset"] != "USDT" or row["status"] != "TRADING":
-                    continue
-                precision = row["quantityPrecision"]
-                if not isinstance(precision, int) or precision < 0:
-                    raise ValueError("交易对数量精度无效")
-                metadata[row["symbol"]] = {
-                    "quotePrecision": row["quotePrecision"],
-                    "quantityPrecision": Decimal(f"1e-{precision}"),
-                }
-        except (KeyError, TypeError, ValueError) as error:
-            self.logger.warning(
-                f"交易对元数据解析失败:{type(error).__name__}，保留旧池"
-            )
+        symbols = response.get("symbols") if isinstance(response, dict) else None
+        if not isinstance(symbols, list):
+            self.logger.warning("交易对元数据结构无效，保留旧池")
             return False
-        if not metadata:
+        contracts = defaultdict(list)
+        universe = {}
+        for row in symbols:
+            symbol = row.get("symbol") if isinstance(row, dict) else None
+            if not isinstance(symbol, str) or not symbol or symbol != symbol.strip():
+                self.logger.warning("忽略无法识别标的的交易对记录")
+                continue
+            contracts[symbol].append(row)
+            if row.get("quoteAsset") == "USDT" and row.get("status") == "TRADING":
+                universe[symbol] = None
+        metadata = {}
+        for symbol, rows in contracts.items():
+            limits = MarketLimits.from_contracts(rows, symbol in universe)
+            if symbol in universe and not limits.valid:
+                self.logger.warning(f"{symbol}交易对状态或数量规则异常，暂停开仓和加仓")
+            metadata[symbol] = {"quantityPrecision": limits.precision, "limits": limits}
+        if not universe:
+            self.cache.symbols_info.update(metadata)
             return False
         self.cache.symbols_info = metadata
-        self.cache.universe = tuple(metadata)
+        self.cache.universe = tuple(universe)
         self.cache.bootstrap_attempted = True
         return True
 
@@ -448,29 +441,36 @@ class BinanceMarketData(MarketData):
         current = self._latest_bar(symbol)
         if current is None:
             return MarketBars()
-        d = current[1][0]
+        today = current[1][0]
+        day = self.KLINE_INTERVAL_MS
+        required = self.KLINE_LIMIT - 1
         try:
             history = self.cache.kline_history.get(symbol)
-            # 唯一写入入口已完整校验并转为不可变元组；复用时只检查周期边界。
-            if history is None or history[-1][0] != d - self.KLINE_INTERVAL_MS:
-                history = await self.gateway.call(
+            if history is None or history[-1][0] != today - day:
+                rows = await self.gateway.call(
                     self.gateway.market_client.rest_api.kline_candlestick_data,
                     symbol=symbol,
                     interval="1d",
-                    start_time=d - 29 * self.KLINE_INTERVAL_MS,
-                    end_time=d - 1,
-                    limit=29,
+                    start_time=today - required * day,
+                    end_time=today - 1,
+                    limit=required,
                 )
-                if not self._valid_history(history, d):
-                    raise ValueError("历史日K数量/日期/数值无效")
-                history = tuple(tuple(row[:6]) for row in history)
+                if (
+                    not isinstance(rows, (list, tuple))
+                    or not 1 <= len(rows) <= required
+                ):
+                    raise ValueError("历史日K数量无效")
+                start = today - len(rows) * day
+                history = tuple(
+                    daily_bar(row, start + i * day) for i, row in enumerate(rows)
+                )
                 self.cache.kline_history[symbol] = history
-            if len(history) < 29:
+            if len(history) < required:
                 raise InsufficientKlineHistory(
-                    f"{symbol}历史日K仅{len(history)}根，需要29根，本次跳过"
+                    f"{symbol}历史日K仅{len(history)}根，需要{required}根，本次跳过"
                 )
             current = self._latest_bar(symbol)
-            if current is None or current[1][0] != d:
+            if current is None or current[1][0] != today:
                 self.logger.warning(f"历史请求期间WS失效或跨日 symbol={symbol}")
                 return MarketBars()
             quote_ms, bar = current
@@ -481,89 +481,12 @@ class BinanceMarketData(MarketData):
             self.logger.exception(f"{symbol}获取历史K线失败")
             return MarketBars()
 
-    @classmethod
-    def _valid_history(cls, rows, d):
-        if not isinstance(rows, (list, tuple)) or not 1 <= len(rows) <= 29:
-            return False
-        for i, row in enumerate(rows):
-            if (
-                not isinstance(row, (list, tuple))
-                or len(row) < 6
-                or type(row[0]) is not int
-            ):
-                return False
-            if row[0] != d - (
-                len(rows) - i
-            ) * cls.KLINE_INTERVAL_MS or not cls._valid_ohlcv(row):
-                return False
-        return True
-
-    def _is_current_5m_bar(self, item) -> bool:
-        """缓存那根是否已是当前5m边界那根：对上就不用再拉（时间戳是收盘时刻）"""
-        timestamp_ms = bar_timestamp_ms(item)
-        if timestamp_ms is None:
-            return False
-        period_ms = self.FIVE_MIN_PERIOD_MS
-        return timestamp_ms == self.gateway.clock.now_ms() // period_ms * period_ms
-
-    @staticmethod
-    def _is_newer_bar(fetched, cached) -> bool:
-        """拉回来的比缓存里那根新才值得换；没缓存时任何带时间戳的都算新"""
-        fetched_ms = bar_timestamp_ms(fetched)
-        if fetched_ms is None:
-            return False
-        if not cached:
-            return True
-        cached_ms = bar_timestamp_ms(cached[-1])
-        return cached_ms is None or fetched_ms > cached_ms
-
-    async def oi_5m(self, symbol, *, require_current=False):
-        rows = await self._get_5m_data(
-            symbol,
-            self.cache.oi_5m,
-            self.gateway.market_client.rest_api.open_interest_statistics,
-            "持仓量",
-        )
-        if require_current and rows and not self._is_current_5m_bar(rows[-1]):
-            return None
-        return rows
-
-    async def _get_5m_data(self, symbol, cache, api_method, data_name):
-        """缓存已是当期那根就不拉；否则拉回来比时间戳，更新才换缓存，最后都用缓存。"""
-        cached = cache.get(symbol)
-        endpoint = "oi" if cache is self.cache.oi_5m else "lsr"
-        if cached and self._is_current_5m_bar(cached[-1]):
-            self.gateway.diagnostics.note("cache", endpoint, "5m", "hit")
-            return cached
-        self.gateway.diagnostics.note(
-            "cache", endpoint, "5m", "lag_refetch" if cached else "miss"
+    def _current_5m(self, stamp: int | None) -> bool:
+        return stamp is not None and stamp == _period_start(
+            self.gateway.clock.now_ms(), self.FIVE_MIN_PERIOD_MS
         )
 
-        try:
-            data = await self.gateway.call(
-                api_method,
-                symbol=symbol,
-                period="5m",
-                limit=1,
-            )
-        except Exception as e:
-            self.logger.error(
-                f"{symbol}获取5m{data_name}数据失败: {type(e).__name__}: {e!r}"
-            )
-            return cache.get(symbol)
-
-        if data and self._is_newer_bar(data[-1], cached):
-            cache[symbol] = data
-        self.gateway.diagnostics.note(
-            "cache_result",
-            endpoint,
-            "5m",
-            "updated" if cache.get(symbol) is not cached else "unchanged",
-        )
-        return cache.get(symbol)
-
-    def _utc_history_boundary_ms(self, dtn: datetime.datetime, period: str) -> int:
-        """返回历史序列当前可用的UTC周期边界，仅支持1d和1h。"""
+    def _utc_history_boundary_ms(self, dtn: datetime, period: str) -> int:
         if period not in ("1d", "1h"):
             raise ValueError(f"不支持的历史数据周期: {period}")
         stamp = (
@@ -571,163 +494,130 @@ class BinanceMarketData(MarketData):
             if dtn == self._cycle_at
             else int(dtn.timestamp() * 1000)
         )
-        interval = self.KLINE_INTERVAL_MS if period == "1d" else 3_600_000
-        return stamp // interval * interval
+        return _period_start(
+            stamp, self.KLINE_INTERVAL_MS if period == "1d" else self.HOUR_MS
+        )
+
+    async def oi_5m(self, symbol, *, require_current=False):
+        rows = await self._statistics(symbol, "oi")
+        if (
+            require_current
+            and rows
+            and not self._current_5m(bar_timestamp_ms(rows[-1]))
+        ):
+            return None
+        return rows
+
+    async def lsr_5m(self, symbol: str):
+        return await self._statistics(symbol, "lsr")
 
     async def oi_history(
         self, symbol: str, dtn: datetime, period: str, *, require_current=False
     ):
-        """按周期缓存完整OI；require_current 禁止返回落后当前边界的兜底缓存。"""
-        available_before_ts = self._utc_history_boundary_ms(dtn, period)
-        cache_key = (symbol, period)
-        cached = self.cache.oi_history.get(cache_key)
-        if cached and bar_timestamp_ms(cached[-1]) == available_before_ts:
-            self.gateway.diagnostics.note("cache", "oi", period, "hit")
+        return await self._statistics(
+            symbol, "oi", history=(dtn, period), require_current_history=require_current
+        )
+
+    async def lsr_1h(self, symbol: str, dtn: datetime):
+        return await self._statistics(symbol, "lsr", history=(dtn, "1h"))
+
+    async def _statistics(
+        self,
+        symbol: str,
+        endpoint: Literal["oi", "lsr"],
+        *,
+        history: tuple[datetime, str] | None = None,
+        require_current_history: bool = False,
+    ):
+        oi = endpoint == "oi"
+        if history is None:
+            period, limit = "5m", 1
+            cache = self.cache.oi_5m if oi else self.cache.lsr_5m
+            key = symbol
+            boundary = None
+        else:
+            _, period = history
+            boundary = self._utc_history_boundary_ms(*history)
+            limit = self.OI_QUERY_LIMIT if oi else self.LONG_SHORT_RATIO_LIMIT
+            cache = self.cache.oi_history if oi else self.cache.lsr_1h
+            key = (symbol, period) if oi else symbol
+
+        cached = cache.get(key)
+        previous = bar_timestamp_ms(cached[-1]) if cached else None
+        hit = self._current_5m(previous) if boundary is None else previous == boundary
+        note = self.gateway.diagnostics.note
+        if hit:
+            note("cache", endpoint, period, "hit")
             return cached
-        self.gateway.diagnostics.note(
-            "cache", "oi", period, "lag_refetch" if cached else "miss"
-        )
-
+        note("cache", endpoint, period, "lag_refetch" if cached else "miss")
         try:
-            oi_history = await self.gateway.call(
-                self.gateway.market_client.rest_api.open_interest_statistics,
-                symbol=symbol,
-                period=period,
-                limit=self.OI_QUERY_LIMIT,
+            api = self.gateway.market_client.rest_api
+            method = api.open_interest_statistics if oi else api.long_short_ratio
+            rows = await self.gateway.call(
+                method, symbol=symbol, period=period, limit=limit
             )
-        except Exception as e:
+        except Exception as error:
+            name = "持仓量" if oi else "多空比"
             self.logger.error(
-                f"{symbol}获取{period}持仓量数据失败: {type(e).__name__}: {e!r}"
+                f"{symbol}获取{period}{name}数据失败: {type(error).__name__}: {error!r}"
             )
-            return None if require_current else self.cache.oi_history.get(cache_key)
+            return None if require_current_history else cache.get(key)
 
-        available_before_ts = self._utc_history_boundary_ms(dtn, period)
-        available_oi = [
-            item
-            for item in (oi_history or [])
-            if item.get("timestamp") is not None
-            and int(item["timestamp"]) <= available_before_ts
-        ]
-        if len(available_oi) >= self.OI_QUERY_LIMIT and self._is_newer_bar(
-            available_oi[-1], cached
-        ):
-            self.cache.oi_history[cache_key] = available_oi
-        self.gateway.diagnostics.note(
-            "cache_result",
-            "oi",
-            period,
-            "updated"
-            if self.cache.oi_history.get(cache_key) is not cached
-            else "unchanged",
-        )
-        result = self.cache.oi_history.get(cache_key)
-        if require_current and (
+        if history is not None:
+            # 请求期间可能跨周期或重新校时，过滤和严格读取使用同一响应时刻的边界。
+            boundary = self._utc_history_boundary_ms(*history)
+            rows = [
+                row
+                for row in (rows or [])
+                if row.get("timestamp") is not None
+                and int(row["timestamp"]) <= boundary
+            ]
+        if rows and len(rows) >= limit:
+            latest = bar_timestamp_ms(rows[-1])
+            if latest is not None and (previous is None or latest > previous):
+                cache[key] = rows
+        result = cache.get(key)
+        status = "unchanged" if result is cached else "updated"
+        note("cache_result", endpoint, period, status)
+        if require_current_history and (
             not result
-            or len(result) < self.OI_QUERY_LIMIT
-            or bar_timestamp_ms(result[-1]) != available_before_ts
+            or len(result) < limit
+            or bar_timestamp_ms(result[-1]) != boundary
         ):
             return None
         return result
 
     async def bd_oi_windows(self, symbol, dtn: datetime):
         """BD 入池及开仓共用的最新持仓量和已完成日线持仓量。"""
-        oi_1d = await self.oi_history(symbol, dtn, "1d")
-        if not oi_1d or len(oi_1d) < self.OI_QUERY_LIMIT:
+        daily = await self.oi_history(symbol, dtn, "1d")
+        if not daily or len(daily) < self.OI_QUERY_LIMIT:
             return None, None
-
-        oi_5m = await self.oi_5m(symbol)
-        if not oi_5m:
+        recent = await self.oi_5m(symbol)
+        if not recent:
             return None, None
-        latest_oi_5m = oi_5m[-1]
-
-        completed = tuple(float(item["sumOpenInterest"]) for item in oi_1d)
-        latest = oi_reading(float(latest_oi_5m["sumOpenInterest"]), latest_oi_5m)
-        return latest, completed
-
-    async def lsr_1h(self, symbol: str, dtn: datetime):
-        """缓存BZ做多所需的1h多空人数比，末根对上UTC小时边界就不拉。"""
-        available_before_ts = self._utc_history_boundary_ms(dtn, "1h")
-
-        cached = self.cache.lsr_1h.get(symbol)
-        if cached and bar_timestamp_ms(cached[-1]) == available_before_ts:
-            self.gateway.diagnostics.note("cache", "lsr", "1h", "hit")
-            return cached
-        self.gateway.diagnostics.note(
-            "cache", "lsr", "1h", "lag_refetch" if cached else "miss"
-        )
-
-        try:
-            data = await self.gateway.call(
-                self.gateway.market_client.rest_api.long_short_ratio,
-                symbol=symbol,
-                period="1h",
-                limit=self.LONG_SHORT_RATIO_LIMIT,
-            )
-        except Exception as e:
-            self.logger.error(
-                f"{symbol}获取1h多空比数据失败: {type(e).__name__}: {e!r}"
-            )
-            return self.cache.lsr_1h.get(symbol)
-
-        available_before_ts = self._utc_history_boundary_ms(dtn, "1h")
-        available_lsr = [
-            item
-            for item in (data or [])
-            if item.get("timestamp") is not None
-            and int(item["timestamp"]) <= available_before_ts
-        ]
-        if len(available_lsr) >= self.LONG_SHORT_RATIO_LIMIT and self._is_newer_bar(
-            available_lsr[-1], cached
-        ):
-            self.cache.lsr_1h[symbol] = available_lsr
-        self.gateway.diagnostics.note(
-            "cache_result",
-            "lsr",
-            "1h",
-            "updated" if self.cache.lsr_1h.get(symbol) is not cached else "unchanged",
-        )
-        return self.cache.lsr_1h.get(symbol)
-
-    async def lsr_5m(self, symbol: str):
-        return await self._get_5m_data(
-            symbol,
-            self.cache.lsr_5m,
-            self.gateway.market_client.rest_api.long_short_ratio,
-            "多空比",
-        )
+        completed = tuple(float(row["sumOpenInterest"]) for row in daily)
+        latest = recent[-1]
+        return oi_reading(float(latest["sumOpenInterest"]), latest), completed
 
     async def basis_rate(self, symbol: str) -> float:
         try:
-            current_time = time.monotonic()
-            cache_entry = self.cache.basis_rate.get(symbol)
-            if (
-                cache_entry
-                and (current_time - cache_entry["timestamp"])
-                < self.BASIS_RATE_CACHE_TTL
-            ):
-                return cache_entry["data"]
+            now = time.monotonic()
+            cached = self.cache.basis_rate.get(symbol)
+            if cached and now - cached["timestamp"] < self.BASIS_RATE_CACHE_TTL:
+                return cached["data"]
 
-            premium_index = await self.gateway.call(
-                self.gateway.market_client.rest_api.mark_price,
-                symbol=symbol,
+            prices = await self.gateway.call(
+                self.gateway.market_client.rest_api.mark_price, symbol=symbol
             )
-            if not premium_index:
+            if not prices:
                 return 0.0
-
-            index_price = float(premium_index.get("indexPrice", 0))
-            mark_price = float(premium_index.get("markPrice", 0))
-
-            if index_price <= 0:
+            index = float(prices.get("indexPrice", 0))
+            mark = float(prices.get("markPrice", 0))
+            if index <= 0:
                 return 0.0
-
-            basis_rate = (mark_price - index_price) / index_price
-
-            self.cache.basis_rate[symbol] = {
-                "data": basis_rate,
-                "timestamp": current_time,
-            }
-
-            return basis_rate
-        except Exception as e:
-            self.logger.error(f"{symbol} 获取基差率失败: {e!s}")
+            rate = (mark - index) / index
+            self.cache.basis_rate[symbol] = {"data": rate, "timestamp": now}
+            return rate
+        except Exception as error:
+            self.logger.error(f"{symbol} 获取基差率失败: {error!s}")
             return 0.0

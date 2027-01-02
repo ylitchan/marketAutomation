@@ -1,7 +1,7 @@
 """多空观察维护和同向冷却。"""
 
 from trading.domain.observation import Observation
-from trading.domain.position import OrderSide, PositionSide, StrategyTag
+from trading.domain.position import OrderSide, StrategyTag
 from trading.domain.state import StatePatch
 from trading.strategy import indicators
 from trading.strategy.autobn.entry import OI_QUERY_LIMIT
@@ -18,9 +18,7 @@ BD_OI_RECENT_COUNT = 3
 
 
 def after_flat(obs, position, now):
-    side = (
-        OrderSide.BUY if position.position_side == PositionSide.LONG else OrderSide.SELL
-    )
+    side = position.open_side
     if obs is None or obs.side != side:
         return obs
     if StrategyTag.BD in position.strategy:
@@ -30,28 +28,13 @@ def after_flat(obs, position, now):
     )
 
 
-def inherit_cooldown(new, previous):
-    if previous is None or previous.side != new.side:
-        return new
-    return new.model_copy(
-        update={"earliest_open_timestamp": previous.earliest_open_timestamp}
-    )
-
-
-async def evaluate_bd_observation(
-    data,
-    symbol,
-    kline_close,
-    kline_volume,
-    dtn,
-    *,
-    refresh_needed=False,
-):
+async def evaluate_bd_observation(data, symbol, bars, dtn, refresh_needed):
     """返回（首次入池，刷新已有BD）；行情和OI各只评估一次。"""
-    if kline_close[-1] < max(kline_close[:-1]):
+    if bars.price < max(bars.closes[:-1]):
         data.note_bd_filter(False)
         return False, False
 
+    kline_volume = bars.volumes
     volume_peak = max(kline_volume)
     if max(kline_volume[-BD_VOLUME_RECENT_COUNT:]) >= volume_peak:
         data.note_bd_filter(False)
@@ -72,8 +55,7 @@ async def evaluate_bd_observation(
 
     oi_window = (*completed, latest.value)
     oi_baseline = oi_window[:-BD_OI_LOOKBACK_COUNT]
-    oi_old = oi_window[-BD_OI_LOOKBACK_COUNT:-BD_OI_RECENT_COUNT]
-    oi_old_peak = max(oi_old)
+    oi_old_peak = max(oi_window[-BD_OI_LOOKBACK_COUNT:-BD_OI_RECENT_COUNT])
     if oi_window[-1] <= oi_old_peak:
         return False, False
 
@@ -86,53 +68,37 @@ async def evaluate_bd_observation(
 
 async def update_observation(data, symbol, bars, state, context):
     obs = state.observations.get(symbol)
-    refresh_existing_bd = obs is not None and StrategyTag.BD in obs.strategy
-    delete_existing_bd = refresh_existing_bd and bars.volumes[-1] >= max(
-        bars.volumes[:-1]
-    )
+    existing_bd = obs is not None and StrategyTag.BD in obs.strategy
+    delete_bd = existing_bd and bars.volumes[-1] >= max(bars.volumes[:-1])
 
     if bars.closes[-2] < bars.price and bars.volumes[-1] >= max(
         bars.volumes[-VOLUME_LOOKBACK_PERIOD:]
     ):
-        new = Observation(
-            price=bars.price,
-            timestamp=context.now.timestamp(),
-            side=OrderSide.BUY,
-            strategy=(StrategyTag.BZ,),
-            name=symbol,
-        )
-        new = inherit_cooldown(new, None if delete_existing_bd else obs)
-        return StatePatch(observations=((symbol, new),))
-
-    if delete_existing_bd:
+        side, tag = OrderSide.BUY, StrategyTag.BZ
+    elif delete_bd:
         return StatePatch(observations=((symbol, None),))
+    else:
+        initial, refresh = await evaluate_bd_observation(
+            data, symbol, bars, context.now, existing_bd
+        )
+        if initial:
+            side, tag = OrderSide.SELL, StrategyTag.BD
+        elif existing_bd and refresh:
+            refreshed = obs.model_copy(
+                update={"price": bars.price, "timestamp": context.now.timestamp()}
+            )
+            return StatePatch(observations=((symbol, refreshed),))
+        else:
+            return StatePatch()
 
-    initial_bd, refresh_bd = await evaluate_bd_observation(
-        data,
-        symbol,
-        bars.closes,
-        bars.volumes,
-        context.now,
-        refresh_needed=bool(refresh_existing_bd),
+    new = Observation(
+        price=bars.price,
+        timestamp=context.now.timestamp(),
+        side=side,
+        strategy=(tag,),
+        name=symbol,
+        earliest_open_timestamp=obs.earliest_open_timestamp
+        if obs and not delete_bd and obs.side == side
+        else None,
     )
-    if initial_bd:
-        new = Observation(
-            price=bars.price,
-            timestamp=context.now.timestamp(),
-            side=OrderSide.SELL,
-            strategy=(StrategyTag.BD,),
-            name=symbol,
-        )
-        new = inherit_cooldown(new, obs)
-        return StatePatch(observations=((symbol, new),))
-
-    if refresh_existing_bd and refresh_bd:
-        refreshed = obs.model_copy(
-            update={
-                "price": bars.price,
-                "timestamp": context.now.timestamp(),
-            }
-        )
-        return StatePatch(observations=((symbol, refreshed),))
-
-    return StatePatch()
+    return StatePatch(observations=((symbol, new),))
